@@ -155,6 +155,8 @@ class SimulationRunState:
     process_pid: Optional[int] = None
     # None 不是关闭写回：旧局、尚未排空和异常退出都不能凭停止状态放行。
     memory_run: Optional[dict] = None
+    # 仅本进程持有原写回器时有效；从磁盘恢复的失败不能推断为单一写回故障。
+    writeback_only_failure: bool = False
     
     def add_action(self, action: AgentAction):
         """添加动作到最近动作列表"""
@@ -729,6 +731,10 @@ class SimulationRunner:
                             )
                         except Exception as error:
                             logger.error(f"停止图谱记忆更新器失败: {error}")
+                            state.writeback_only_failure = (
+                                desired_status != RunnerStatus.FAILED
+                                and monitor_error is None and process.poll() in (None, 0)
+                            )
                             desired_status = RunnerStatus.FAILED
                             error_message = error_message or f"图谱写入未完整完成: {error}"
 
@@ -1070,7 +1076,11 @@ class SimulationRunner:
                         receipt = ZepGraphMemoryManager.stop_updater(simulation_id)
                         # 仅保留原有云端写回器重试成功的语义。重启后没有写回器
                         # 或本地单独收尾拿到回执，都不能证明监控已签收日志尾部。
-                        cloud_recovered = was_failed and retrying_finalization and receipt is None
+                        cloud_recovered = (
+                            was_failed and retrying_finalization
+                            and state.writeback_only_failure and receipt is None
+                        )
+                        state.writeback_only_failure = False
                         cls._graph_memory_enabled.pop(simulation_id, None)
                     except Exception as error:
                         logger.error("停止图谱记忆更新器失败: simulation_id=%s, error=%s", simulation_id, error)
@@ -1087,7 +1097,7 @@ class SimulationRunner:
                         )
                         cls._manual_stop_requests.discard(simulation_id)
                         raise RuntimeError(state.error) from error
-                if state.error and not cloud_recovered:
+                if (was_failed or state.error) and not cloud_recovered:
                     state.runner_status = RunnerStatus.FAILED
                 else:
                     state.runner_status = RunnerStatus.STOPPED

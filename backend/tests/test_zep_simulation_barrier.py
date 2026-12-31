@@ -153,11 +153,13 @@ def test_manual_stop_timeout_leaves_monitor_owned_state_stopping(monkeypatch):
         SimulationRunner._manual_stop_requests.discard("sim-timeout")
 
 
-def test_failed_ingestion_finalization_can_be_retried(monkeypatch):
+@pytest.mark.parametrize("writeback_only", [True, False])
+def test_failed_ingestion_finalization_can_be_retried(monkeypatch, writeback_only):
     state = SimulationRunState(
         simulation_id="sim-retry",
         runner_status=RunnerStatus.FAILED,
         error="first drain timed out",
+        writeback_only_failure=writeback_only,
     )
     monkeypatch.setattr(
         SimulationRunner,
@@ -183,9 +185,15 @@ def test_failed_ingestion_finalization_can_be_retried(monkeypatch):
     SimulationRunner._monitor_threads.pop("sim-retry", None)
 
     try:
-        result = SimulationRunner.stop_simulation("sim-retry")
-        assert result.runner_status == RunnerStatus.STOPPED
-        assert result.error is None
+        if writeback_only:
+            result = SimulationRunner.stop_simulation("sim-retry")
+            assert result.runner_status == RunnerStatus.STOPPED
+            assert result.error is None
+        else:
+            with pytest.raises(RuntimeError, match="first drain timed out"):
+                SimulationRunner.stop_simulation("sim-retry")
+            assert state.runner_status == RunnerStatus.FAILED
+        assert not state.writeback_only_failure
     finally:
         SimulationRunner._graph_memory_enabled.pop("sim-retry", None)
         SimulationRunner._manual_stop_requests.discard("sim-retry")

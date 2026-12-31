@@ -127,6 +127,39 @@ def test_failed_drain_while_monitor_only_waits_for_interview(tmp_path, monkeypat
     assert attempts == [RunnerStatus.STOPPING, RunnerStatus.STOPPING]
 
 
+@pytest.mark.parametrize("code, primary", [(7, "进程退出码: 7"), (0, "缺少结束标记")])
+def test_cloud_recovery_cannot_erase_producer_failure(tmp_path, monkeypatch, code, primary):
+    monkeypatch.setattr(SimulationManager, "SIMULATION_DATA_DIR", str(tmp_path))
+    sid = SimulationManager().create_simulation("p", "graph").simulation_id
+    state = SimulationRunState(sid, runner_status=RunnerStatus.RUNNING,
+                               twitter_running=True, reddit_running=True)
+    for attr, value in {
+        "RUN_STATE_DIR": str(tmp_path), "_run_states": {sid: state},
+        "_processes": {sid: SimpleNamespace(poll=lambda: code)},
+        "_monitor_threads": {}, "_manual_stop_requests": set(), "_graph_memory_enabled": {sid: True},
+    }.items():
+        monkeypatch.setattr(Runner, attr, value)
+    attempts = []
+
+    def drain():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise TimeoutError("secondary error")
+
+    monkeypatch.setattr(ZepGraphMemoryManager, "_updaters", {sid: SimpleNamespace(stop=drain)})
+    Runner._monitor_simulation(sid)
+    first = state.error
+    assert primary in first
+    with pytest.raises(RuntimeError, match=primary):
+        Runner.stop_simulation(sid)
+    assert len(attempts) == 2 and ZepGraphMemoryManager.get_updater(sid) is None
+    Runner._run_states.clear()
+    run = Runner.get_run_state(sid)
+    meta = SimulationManager().get_simulation(sid)
+    assert run.runner_status == RunnerStatus.FAILED and meta.status.value == "failed"
+    assert run.error == meta.error == first
+
+
 def test_cleanup_keeps_first_local_failure_on_disk(tmp_path, monkeypatch):
     monkeypatch.setattr(SimulationManager, "SIMULATION_DATA_DIR", str(tmp_path))
     sid = SimulationManager().create_simulation("p", "graph").simulation_id
