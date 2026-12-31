@@ -188,8 +188,8 @@ def test_pending_episode_wait_has_a_deadline(monkeypatch):
     )
     timestamps = iter([0.0, 2.0])
     monkeypatch.setattr(updater_module, "ZEP_INGESTION_WAIT_TIMEOUT_SECONDS", 1)
-    monkeypatch.setattr(updater_module.time, "time", lambda: next(timestamps))
-    monkeypatch.setattr(updater_module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(updater_module, "time", SimpleNamespace(
+        monotonic=lambda: next(timestamps), sleep=lambda _seconds: None))
 
     with pytest.raises(TimeoutError, match="pending"):
         updater._wait_for_pending_episodes()
@@ -223,7 +223,7 @@ def test_flush_deadline_keeps_unattempted_platform_for_a_safe_retry(monkeypatch)
     reddit_activity = _activity(2)
     reddit_activity.platform = "reddit"
     updater._platform_buffers["reddit"] = [reddit_activity]
-    monkeypatch.setattr(updater_module.time, "time", lambda: now[0])
+    monkeypatch.setattr(updater_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
 
     with pytest.raises(TimeoutError, match="deadline"):
         updater._flush_remaining(deadline=1.0)

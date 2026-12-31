@@ -288,6 +288,8 @@ class ZepGraphMemoryUpdater:
         self._skipped_count = 0     # 被过滤跳过的活动数（DO_NOTHING）
         self._failed_batches: List[Dict[str, Any]] = []
         self._pending_episode_uuids: List[str] = []
+        self._local_deadline: float | None = None
+        self._local_hard_deadline: float | None = None
         
         logger.info(f"ZepGraphMemoryUpdater 初始化完成: graph_id={graph_id}, batch_size={self.BATCH_SIZE}")
     
@@ -313,9 +315,19 @@ class ZepGraphMemoryUpdater:
         self._worker_thread.start()
         logger.info(f"ZepGraphMemoryUpdater 已启动: graph_id={self.graph_id}")
     
+    def _drain_deadline(self) -> float:
+        # 同一写回器再次进入清理时不能重新获得完整等待窗口。
+        if self._local_deadline is not None:
+            return self._local_deadline
+        deadline = time.monotonic() + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+        if isinstance(self.client, LocalMemoryClient):
+            self._local_deadline = deadline
+            self._local_hard_deadline = deadline + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+        return deadline
+
     def stop(self):
-        """Drain the worker, flush tail events, and wait for Cloud ingestion."""
-        deadline = time.time() + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+        """Drain the worker, flush tail events, and wait for verified ingestion."""
+        deadline = self._drain_deadline()
         # Serialize the accepting->closed transition with add_activity's
         # check+enqueue operation. This closes the small race where a producer
         # could enqueue after both the worker and final flush had exited.
@@ -323,7 +335,7 @@ class ZepGraphMemoryUpdater:
             self._running = False
 
         if self._worker_thread and self._worker_thread.is_alive():
-            join_timeout = max(0.0, deadline - time.time())
+            join_timeout = max(0.0, deadline - time.monotonic())
             self._worker_thread.join(timeout=join_timeout)
             if self._worker_thread.is_alive():
                 raise TimeoutError(
@@ -496,7 +508,7 @@ class ZepGraphMemoryUpdater:
 
         processed_count = 0
         for payload_activities, combined_text in self._build_episode_payloads(activities):
-            if deadline is not None and time.time() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise _DrainDeadlineExceeded(processed_count)
             try:
                 episode = self.client.graph.add(
@@ -586,7 +598,7 @@ class ZepGraphMemoryUpdater:
                 continue
             display_name = self._get_platform_display_name(platform)
             logger.info(f"发送{display_name}平台剩余的 {len(buffer)} 条活动")
-            if deadline is not None and time.time() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(
                     "Zep updater drain deadline elapsed before flushing all activities"
                 )
@@ -609,18 +621,31 @@ class ZepGraphMemoryUpdater:
         if not pending:
             return
 
-        if deadline is None:
-            deadline = time.time() + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+        local = isinstance(self.client, LocalMemoryClient)
+        if deadline is None or local:
+            deadline = self._drain_deadline()
         while pending:
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
+                if local:
+                    reason = "达到总时限" if deadline == self._local_hard_deadline else "未取得新进展"
+                    raise TimeoutError(f"本地活动写回超时（{reason}），仍有 {len(pending)} 批待核验")
                 raise TimeoutError(
                     f"Zep simulation ingestion timed out with {len(pending)} "
                     "episode(s) pending"
                 )
-            if isinstance(self.client, LocalMemoryClient):
-                pending.difference_update(self.client.graph.verified_activities())
+            if local:
+                confirmed = pending.intersection(self.client.graph.verified_activities())
+                now = time.monotonic()
+                if now >= deadline:
+                    continue  # 在途查询晚到，不能越过截止时间或延长窗口。
+                if confirmed:
+                    pending.difference_update(confirmed)
+                    self._pending_episode_uuids = sorted(pending)
+                    deadline = min(now + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS, self._local_hard_deadline)
+                    self._local_deadline = deadline
+                    logger.info("本地活动写回新增核验 %d 批，剩余 %d 批", len(confirmed), len(pending))
                 if pending:
-                    time.sleep(3)
+                    time.sleep(min(3, deadline - now))
                 continue
             for episode_uuid in list(pending):
                 episode = call_zep_read_with_retry(

@@ -394,6 +394,54 @@ def test_dropped_queue_item_has_no_receipt(local):
         updater.stop()
 
 
+@pytest.mark.parametrize("case, end, reason", [
+    ("steady", 705, None),
+    ("unchanged", 600, "未取得新进展"),
+    ("duplicates", 690, "未取得新进展"),
+    ("ceiling", 1200, "达到总时限"),
+    ("late", 601, "未取得新进展"),
+])
+def test_local_wait_renews_only_for_new_receipts(local, monkeypatch, case, end, reason):
+    from types import SimpleNamespace
+    from app.services import zep_graph_memory_updater as module
+
+    now = 0
+    polls = []
+    updater = module.ZepGraphMemoryUpdater(local.graph_id, simulation_id="sim")
+    updater._pending_episode_uuids = ["a", "b", "c"]
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def verified():
+        polls.append(now)
+        if case == "late":
+            advance(601)
+            return {"a", "b", "c"}
+        if case == "steady":
+            return {k for k, t in zip("abc", (90, 507, 705)) if now >= t}
+        if case == "ceiling":
+            return {k for k, t in zip("abc", (495, 996, 1200)) if now >= t}
+        if case == "duplicates" and now >= 90:
+            return {"a", "unrelated"}
+        return {"unrelated"}
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr(updater.client.graph, "verified_activities", verified)
+    if reason:
+        with pytest.raises(TimeoutError, match=reason):
+            updater.stop()
+        count = len(polls)
+        with pytest.raises(TimeoutError, match=reason):
+            updater.stop()
+        assert len(polls) == count
+    else:
+        updater.stop()
+        assert updater.get_stats()["pending_episode_count"] == 0
+    assert now == end
+
+
 def test_cloud_profile_client_failure_keeps_official_fallback(local, monkeypatch):
     from app.services import oasis_profile_generator as profiles
 
