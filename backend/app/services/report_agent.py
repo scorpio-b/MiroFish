@@ -1807,6 +1807,18 @@ class ReportAgent:
             
             return report
     
+    def _chat_answer(self, response: str, calls: list) -> dict:
+        """Never display an unfinished tool request as the agent's answer."""
+        answer = self._strip_fake_tool_results(response).strip()
+        if (not answer or re.search(r"<(?:[|｜]+DSML|/?tool_call\b)|\[TOOL_CALL\]", answer, re.I)
+                or self._parse_tool_calls(answer)):
+            raise ValueError("追问未得到有效回答：模型返回了空内容或未完成的工具请求")
+        return {
+            "response": answer,
+            "tool_calls": calls,
+            "sources": [call.get("parameters", {}).get("query", "") for call in calls],
+        }
+
     def chat(
         self, 
         message: str,
@@ -1864,6 +1876,24 @@ class ReportAgent:
             "content": message
         })
         
+        # Explicit graph lookups need no model decision. Ordinary questions keep
+        # the report-first tool loop, including the original two-call limit.
+        if re.match(
+            r"^\s*(?:(?:请|帮我|请帮我)?(?:用|通过|查阅|查询|检索|搜索)(?:知识)?图谱"
+            r"|(?:please\s+)?(?:search|query|check|consult)\s+(?:the\s+)?(?:knowledge\s+)?graph\b)",
+            message, re.I,
+        ):
+            params = {"query": message, "limit": 10}
+            result = self.zep_tools.quick_search(graph_id=self.graph_id, **params)
+            messages[0]["content"] = (
+                f"预测条件：{self.simulation_requirement}\n报告：{report_content}\n"
+                "依据下列图谱检索结果回答用户问题，区分报告推断和检索证据。"
+                "证据不足请说明，不再调用工具。\n" + get_language_instruction()
+            )
+            messages.append({"role": "user", "content": "[quick_search结果]\n" + result.to_text()[:1500]})
+            answer = self.llm.chat(messages=messages, temperature=0.5)
+            return self._chat_answer(answer, [{"name": "quick_search", "parameters": params}])
+
         # ReACT循环（简化版）
         tool_calls_made = []
         max_iterations = 2  # 减少迭代轮数
@@ -1878,22 +1908,17 @@ class ReportAgent:
             tool_calls = self._parse_tool_calls(response)
             
             if not tool_calls:
-                # 没有工具调用，直接返回响应
-                clean_response = re.sub(r'<tool_call>.*?</tool_call>', '', response, flags=re.DOTALL)
-                clean_response = re.sub(r'\[TOOL_CALL\].*?\)', '', clean_response)
-                clean_response = ReportAgent._strip_fake_tool_results(clean_response)
-                
-                return {
-                    "response": clean_response.strip(),
-                    "tool_calls": tool_calls_made,
-                    "sources": [tc.get("parameters", {}).get("query", "") for tc in tool_calls_made]
-                }
+                return self._chat_answer(response, tool_calls_made)
             
             # 执行工具调用（限制数量）
             tool_results = []
             for call in tool_calls[:1]:  # 每轮最多执行1次工具调用
                 if len(tool_calls_made) >= self.MAX_TOOL_CALLS_PER_CHAT:
                     break
+                if (not self._is_valid_tool_call(call)
+                        or call["name"] not in self.VALID_TOOL_NAMES
+                        or not isinstance(call.get("parameters", {}), dict)):
+                    raise ValueError("追问工具名或参数格式无效")
                 result = self._execute_tool(call["name"], call.get("parameters", {}))
                 tool_results.append({
                     "tool": call["name"],
@@ -1916,16 +1941,7 @@ class ReportAgent:
             temperature=0.5
         )
         
-        # 清理响应
-        clean_response = re.sub(r'<tool_call>.*?</tool_call>', '', final_response, flags=re.DOTALL)
-        clean_response = re.sub(r'\[TOOL_CALL\].*?\)', '', clean_response)
-        clean_response = ReportAgent._strip_fake_tool_results(clean_response)
-        
-        return {
-            "response": clean_response.strip(),
-            "tool_calls": tool_calls_made,
-            "sources": [tc.get("parameters", {}).get("query", "") for tc in tool_calls_made]
-        }
+        return self._chat_answer(final_response, tool_calls_made)
 
 
 class ReportManager:
