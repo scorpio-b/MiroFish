@@ -171,6 +171,85 @@ def test_stop_rejected_during_launch_then_accepted(prepared):
     popen.assert_called_once()
 
 
+def test_shutdown_waits_for_launch_and_terminates_registered_child(tmp_path, monkeypatch):
+    for owner, attr in ((R, "RUN_STATE_DIR"), (SimulationManager, "SIMULATION_DATA_DIR"),
+                        (Config, "OASIS_SIMULATION_DATA_DIR")):
+        monkeypatch.setattr(owner, attr, str(tmp_path))
+    for name in ("_run_states", "_processes", "_monitor_threads", "_action_queues",
+                 "_graph_memory_enabled", "_stdout_files", "_stderr_files"):
+        monkeypatch.setattr(R, name, {})
+    monkeypatch.setattr(R, "_cleanup_done", False)
+    monkeypatch.setattr(R, "_manual_stop_requests", set())
+    monkeypatch.setattr(runner.ZepGraphMemoryManager, "_updaters", {})
+    sid = SimulationManager().create_simulation("project", "graph").simulation_id
+    (tmp_path / sid / "simulation_config.json").write_text("{}")
+    spawning, release, closing, terminated = Event(), Event(), Event(), Event()
+    child = SimpleNamespace(pid=123, poll=lambda: -15 if terminated.is_set() else None)
+    stop = R.stop_simulation
+
+    def spawn(*args, **kwargs):
+        spawning.set()
+        assert release.wait(5)
+        return child
+
+    def close(simulation_id, *, shutdown):
+        assert shutdown and simulation_id == sid
+        closing.set()
+        return stop(simulation_id, shutdown=shutdown)
+
+    monkeypatch.setattr(runner.subprocess, "Popen", spawn)
+    monkeypatch.setattr(R, "stop_simulation", close)
+    monkeypatch.setattr(R, "_terminate_process", lambda *_: terminated.set())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        started = pool.submit(R.start_simulation, sid)
+        try:
+            assert spawning.wait(3)
+            cleanup = pool.submit(R.cleanup_all_simulations)
+            assert closing.wait(3)
+            assert not cleanup.done()
+        finally:
+            release.set()
+        started.result(timeout=5)
+        cleanup.result(timeout=8)
+    assert terminated.is_set() and R._cleanup_done
+    assert not R._processes and not R._monitor_threads and not R._manual_stop_requests
+    assert R.get_run_state(sid).runner_status == RunnerStatus.STOPPED
+    assert SimulationManager().get_simulation(sid).status == SimulationStatus.STOPPED
+
+
+def test_orphan_starting_snapshot_is_not_a_live_launch(prepared):
+    path, _, popen = prepared
+    R._save_run_state(SimulationRunState(path.name, runner_status=RunnerStatus.STARTING,
+                                        launching=True))
+    R._run_states.clear()
+    assert R.stop_simulation(path.name).runner_status == RunnerStatus.STOPPED
+    popen.assert_not_called()
+
+
+@pytest.mark.parametrize("when", ["before", "init_error", "after_init"])
+def test_launch_interrupted_before_spawn(prepared, monkeypatch, when):
+    path, _, popen = prepared
+    monkeypatch.setattr(R, "_cleanup_done", when == "before")
+    drained = Mock()
+
+    def initialize(sid, graph):
+        if when == "init_error":
+            raise RuntimeError("initialization failed")
+        R._cleanup_done = True
+
+    monkeypatch.setattr(runner.ZepGraphMemoryManager, "create_updater", initialize)
+    monkeypatch.setattr(runner.ZepGraphMemoryManager, "stop_updater", drained)
+    with pytest.raises(RuntimeError, match="initialization failed" if when == "init_error" else "服务正在关闭"):
+        R.start_simulation(path.name, graph_id="graph", enable_graph_memory_update=True)
+    popen.assert_not_called()
+    assert drained.call_count == int(when == "after_init")
+    state = R.get_run_state(path.name)
+    if when == "before":
+        assert state is None
+    else:
+        assert state.runner_status == RunnerStatus.FAILED and not state.launching
+
+
 def test_archive_failure_rolls_back_before_start(prepared, monkeypatch):
     path, start, popen = prepared
     save_run(path, RunnerStatus.COMPLETED)
