@@ -43,6 +43,51 @@ def test_conflicting_owners(local):
         local_for_graph(local.graph_id)
 
 
+@pytest.mark.parametrize("broken", ['{"name":"private', '[]', '{"created_at":null}'])
+def test_damaged_neighbor_isolated_for_reads_only(local, tmp_path, monkeypatch, caplog, broken):
+    from types import SimpleNamespace
+    from flask import Flask
+    from app.api import graph
+
+    monkeypatch.setattr(Config, "MEMORY_BACKEND", "zep")
+    monkeypatch.setattr(Config, "ZEP_API_KEY", "unused")
+    cloud = ProjectManager.create_project()
+    cloud.graph_id = "cloud"
+    ProjectManager.save_project(cloud)
+    damaged = ProjectManager.create_project()
+    (tmp_path / damaged.project_id / "project.json").write_text(broken)
+    calls = []
+
+    def builder(client):
+        return SimpleNamespace(
+            get_graph_data=lambda gid: calls.append((gid, client and client.project_id)),
+            delete_graph=lambda gid: pytest.fail("unsafe delete"),
+        )
+
+    monkeypatch.setattr(graph, "_builder", builder)
+    monkeypatch.setattr(graph, "_active_graph_consumers", lambda gid: [])
+    with Flask(__name__).app_context():
+        for gid in (cloud.graph_id, local.graph_id):
+            assert graph.get_graph_data(gid).get_json()["success"]
+            with pytest.raises(ValueError, match="归属"):
+                graph._delete_cloud_graph_if_present(gid)
+        assert graph.get_graph_data("unresolved")[1] == 500
+    assert calls == [("cloud", None), (local.graph_id, local.project_id)]
+    assert {p.project_id for p in ProjectManager.list_projects()} == {cloud.project_id, local.project_id}
+    assert damaged.project_id in caplog.text and "private" not in caplog.text
+
+
+def test_local_id_without_backend_never_routes_to_cloud(local, tmp_path, monkeypatch):
+    import json
+
+    data = local.to_dict()
+    del data["memory_backend"]
+    (tmp_path / local.project_id / "project.json").write_text(json.dumps(data))
+    monkeypatch.setattr(Config, "MEMORY_BACKEND", "zep")
+    with pytest.raises(ValueError, match="不匹配"):
+        local_for_graph(local.graph_id)
+
+
 def test_no_cloud_fallback(local, monkeypatch):
     monkeypatch.setattr(Config, "ZEP_API_KEY", "unused")
     calls = []

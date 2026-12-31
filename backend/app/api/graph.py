@@ -99,7 +99,7 @@ def _delete_cloud_graph_if_present(graph_id: str | None) -> None:
                 f"{', '.join(active_simulations)}"
             )
         try:
-            _builder(local_for_graph(graph_id)).delete_graph(graph_id)
+            _builder(local_for_graph(graph_id, require_complete=True)).delete_graph(graph_id)
         except NotFoundError:
             logger.info("Zep Cloud graph already absent: %s", graph_id)
 
@@ -888,13 +888,14 @@ def get_graph_data(graph_id: str):
     获取图谱数据（节点和边）
     """
     try:
-        if not Config.ZEP_API_KEY and not local_for_graph(graph_id):
+        local = local_for_graph(graph_id)
+        if not Config.ZEP_API_KEY and not local:
             return jsonify({
                 "success": False,
                 "error": t('api.zepApiKeyMissing')
             }), 500
         
-        builder = _builder(local_for_graph(graph_id))
+        builder = _builder(local)
         graph_data = builder.get_graph_data(graph_id)
         
         return jsonify({

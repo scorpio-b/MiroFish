@@ -5,6 +5,7 @@
 
 import os
 import json
+import logging
 import uuid
 import shutil
 from datetime import datetime
@@ -13,6 +14,8 @@ from enum import Enum
 from dataclasses import dataclass, field, asdict
 from ..config import Config
 from ..utils.atomic_file import atomic_write
+
+logger = logging.getLogger(__name__)
 
 
 class ProjectStatus(str, Enum):
@@ -206,8 +209,28 @@ class ProjectManager:
         
         with open(meta_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
-        
+        if (not isinstance(data, dict) or data.get("project_id") != project_id
+                or not isinstance(data.get("created_at", ""), str)):
+            raise ValueError("项目元数据无效")
+
         return Project.from_dict(data)
+
+    @classmethod
+    def _scan_projects(cls) -> tuple[List[Project], bool]:
+        """坏记录不影响其余项目的读取，但不能据此推断图谱无人持有。"""
+        cls._ensure_projects_dir()
+        projects = []
+        complete = True
+        for project_id in os.listdir(cls.PROJECTS_DIR):
+            try:
+                project = cls.get_project(project_id)
+            except (ValueError, TypeError, OSError) as error:
+                complete = False
+                logger.warning("项目元数据读取失败：%s (%s)", project_id, type(error).__name__)
+                continue
+            if project:
+                projects.append(project)
+        return projects, complete
     
     @classmethod
     def list_projects(cls, limit: Optional[int] = 50) -> List[Project]:
@@ -220,28 +243,19 @@ class ProjectManager:
         Returns:
             项目列表，按创建时间倒序
         """
-        cls._ensure_projects_dir()
-        
-        projects = []
-        for project_id in os.listdir(cls.PROJECTS_DIR):
-            project = cls.get_project(project_id)
-            if project:
-                projects.append(project)
-        
+        projects, _ = cls._scan_projects()
         # 按创建时间倒序排序
         projects.sort(key=lambda p: p.created_at, reverse=True)
         
         return projects if limit is None else projects[:limit]
 
     @classmethod
-    def find_projects_by_graph_id(cls, graph_id: str) -> List[Project]:
-        """Return every persisted project that references a Cloud graph."""
-
-        return [
-            project
-            for project in cls.list_projects(limit=None)
-            if project.graph_id == graph_id
-        ]
+    def find_projects_by_graph_id(cls, graph_id: str, *, require_complete: bool = True) -> List[Project]:
+        projects, complete = cls._scan_projects()
+        owners = [p for p in projects if p.graph_id == graph_id]
+        if not complete and (require_complete or not owners):
+            raise ValueError("项目元数据损坏，无法完整核实图谱归属")
+        return owners
     
     @classmethod
     def delete_project(cls, project_id: str) -> bool:
