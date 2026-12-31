@@ -820,19 +820,23 @@ class SimulationRunner:
             graph_updater = ZepGraphMemoryManager.get_updater(state.simulation_id)
         
         try:
-            with open(log_path, 'r', encoding='utf-8') as f:
+            # A writer may pause in the middle of a UTF-8 character. Decode only
+            # complete records and keep the byte offset of the unfinished one.
+            with open(log_path, 'rb') as f:
+                if os.fstat(f.fileno()).st_size < position:
+                    raise RuntimeError(f"{platform} 活动日志被截短")
                 f.seek(position)
                 while True:
                     start = f.tell()
                     line = f.readline()
                     if not line:
                         break
-                    if not final and not line.endswith("\n"):
+                    if not final and not line.endswith(b"\n"):
                         return start
                     line = line.strip()
                     if line:
                         try:
-                            action_data = json.loads(line)
+                            action_data = json.loads(line.decode("utf-8"))
                             
                             # 处理事件类型的条目
                             if "event_type" in action_data:
@@ -907,7 +911,7 @@ class SimulationRunner:
                             if graph_updater:
                                 graph_updater.add_activity_from_dict(action_data, platform)
                             
-                        except json.JSONDecodeError:
+                        except (json.JSONDecodeError, UnicodeDecodeError):
                             raise ValueError(f"{platform} 活动日志损坏，位置 {start}") from None
                 return f.tell()
         except Exception as e:
