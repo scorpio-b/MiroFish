@@ -1,7 +1,7 @@
 """Regression: page reentry and stale start requests must not replace a run."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -138,6 +138,36 @@ def test_concurrent_first_starts_have_one_owner(prepared, monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:
         responses = list(pool.map(lambda _: start().status_code, range(2)))
     assert sorted(responses) == [200, 400]
+    popen.assert_called_once()
+
+
+def test_stop_rejected_during_launch_then_accepted(prepared):
+    path, start, popen = prepared
+    entered, release = Event(), Event()
+    process = SimpleNamespace(pid=123, poll=lambda: 0)
+
+    def spawn(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return process
+
+    popen.side_effect = spawn
+    app = Flask(__name__)
+    app.register_blueprint(api.simulation_bp)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(start)
+        try:
+            assert entered.wait(3)
+            before = snapshot(path)
+            response = app.test_client().post("/stop", json={"simulation_id": path.name})
+            assert response.status_code == 409
+            assert response.get_json()["success"] is False
+            assert snapshot(path) == before and path.name not in R._manual_stop_requests
+        finally:
+            release.set()
+        assert future.result().status_code == 200
+    R._monitor_threads[path.name].join(timeout=2)
+    assert R.stop_simulation(path.name).runner_status == RunnerStatus.STOPPED
     popen.assert_called_once()
 
 

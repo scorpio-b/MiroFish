@@ -17,6 +17,7 @@ from ..services.simulation_manager import SimulationManager, SimulationStatus
 from ..services.simulation_runner import (
     SimulationRunner,
     RunnerStatus,
+    SimulationStarting,
     SimulationStopPending,
 )
 from ..services.zep_graph_memory_updater import ZepGraphMemoryManager
@@ -1754,6 +1755,8 @@ def stop_simulation():
             "data": run_state.to_dict()
         })
 
+    except SimulationStarting as e:
+        return jsonify(success=False, error=str(e)), 409
     except SimulationStopPending as e:
         return jsonify({
             "success": False,

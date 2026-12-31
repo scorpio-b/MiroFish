@@ -55,6 +55,10 @@ class SimulationStopPending(TimeoutError):
     """The monitor still owns a bounded graph-ingestion finalization."""
 
 
+class SimulationStarting(RuntimeError):
+    """The launch has not handed a process to the monitor yet."""
+
+
 @dataclass
 class AgentAction:
     """Agent动作记录"""
@@ -157,6 +161,8 @@ class SimulationRunState:
     memory_run: Optional[dict] = None
     # 仅本进程持有原写回器时有效；从磁盘恢复的失败不能推断为单一写回故障。
     writeback_only_failure: bool = False
+    # 只标记本进程的启动窗口，不阻止清理上次服务遗留的 STARTING 快照。
+    launching: bool = False
     
     def add_action(self, action: AgentAction):
         """添加动作到最近动作列表"""
@@ -423,6 +429,7 @@ class SimulationRunner:
         state = SimulationRunState(
             simulation_id=simulation_id,
             runner_status=RunnerStatus.STARTING,
+            launching=True,
             memory_run=None if enable_graph_memory_update else {"enabled": False},
             total_rounds=total_rounds,
             total_simulation_hours=total_hours,
@@ -437,6 +444,8 @@ class SimulationRunner:
 
         # 在同一把锁内复核原局、归档和占用 ID，防止并发请求都通过预检。
         with cls._finalization_lock(simulation_id):
+            if cls._cleanup_done:
+                raise RuntimeError("服务正在关闭，不能启动模拟")
             existing = cls.get_run_state(simulation_id)
             active_statuses = {
                 RunnerStatus.STARTING,
@@ -472,6 +481,7 @@ class SimulationRunner:
                 logger.error(f"创建图谱记忆更新器失败: {e}")
                 cls._graph_memory_enabled[simulation_id] = False
                 state.runner_status = RunnerStatus.FAILED
+                state.launching = False
                 state.error = f"Zep图谱更新器初始化失败: {e}"
                 with cls._finalization_lock(simulation_id):
                     cls._save_run_state(state)
@@ -523,31 +533,30 @@ class SimulationRunner:
             
             # 设置工作目录为模拟目录（数据库等文件会生成在此）
             # 使用 start_new_session=True 创建新的进程组，确保可以通过 os.killpg 终止所有子进程
-            process = subprocess.Popen(
-                cmd,
-                cwd=sim_dir,
-                stdout=main_log_file,
-                stderr=subprocess.STDOUT,  # stderr 也写入同一个文件
-                text=True,
-                encoding='utf-8',  # 显式指定编码
-                bufsize=1,
-                env=env,  # 传递带有 UTF-8 设置的环境变量
-                start_new_session=True,  # 创建新进程组，确保服务器关闭时能终止所有相关进程
-            )
-            
-            # Capture locale before spawning monitor thread
-            current_locale = get_locale()
-
-            monitor_thread = threading.Thread(
-                target=cls._monitor_simulation,
-                args=(simulation_id, current_locale),
-                daemon=True
-            )
-
-            # Atomically publish every resource needed by stop/finalization.
-            # The monitor is registered before start; if it exits immediately,
-            # it waits on the same lock until RUNNING is fully visible.
+            # 创建进程与登记句柄共用收尾锁；服务关停不能在二者之间漏掉子进程。
             with cls._finalization_lock(simulation_id):
+                if cls._cleanup_done or state.runner_status != RunnerStatus.STARTING:
+                    raise RuntimeError("服务正在关闭或启动已取消")
+                process = subprocess.Popen(
+                    cmd,
+                    cwd=sim_dir,
+                    stdout=main_log_file,
+                    stderr=subprocess.STDOUT,  # stderr 也写入同一个文件
+                    text=True,
+                    encoding='utf-8',  # 显式指定编码
+                    bufsize=1,
+                    env=env,  # 传递带有 UTF-8 设置的环境变量
+                    start_new_session=True,  # 创建新进程组，确保服务器关闭时能终止所有相关进程
+                )
+
+                # Capture locale before spawning monitor thread
+                current_locale = get_locale()
+
+                monitor_thread = threading.Thread(
+                    target=cls._monitor_simulation,
+                    args=(simulation_id, current_locale),
+                    daemon=True
+                )
                 cls._stdout_files[simulation_id] = main_log_file
                 cls._stderr_files[simulation_id] = None
                 state.process_pid = process.pid
@@ -560,6 +569,7 @@ class SimulationRunner:
                     RunnerStatus.RUNNING,
                 )
                 monitor_thread.start()
+                state.launching = False
             
             logger.info(f"模拟启动成功: {simulation_id}, pid={process.pid}, platform={platform}")
             
@@ -590,6 +600,7 @@ class SimulationRunner:
             state.twitter_running = False
             state.reddit_running = False
             state.error = str(e)
+            state.launching = False
             if cleanup_errors:
                 state.error += "; " + "; ".join(cleanup_errors)
             with cls._finalization_lock(simulation_id):
@@ -997,12 +1008,17 @@ class SimulationRunner:
     @contextmanager
     def _stop_guard(cls, simulation_id: str, shutdown: bool):
         lock = cls._finalization_lock(simulation_id)
-        if not lock.acquire(blocking=shutdown):
-            raise SimulationStopPending("模拟正在收尾，请稍后查询状态")
+        acquired = lock.acquire(blocking=shutdown)
         try:
+            current = cls._run_states.get(simulation_id)
+            if not shutdown and current and current.launching:
+                raise SimulationStarting("模拟正在启动，停止请求未受理，请在启动完成后重试")
+            if not acquired:
+                raise SimulationStopPending("模拟正在收尾，请稍后查询状态")
             yield
         finally:
-            lock.release()
+            if acquired:
+                lock.release()
 
     @classmethod
     def stop_simulation(cls, simulation_id: str, *, shutdown: bool = False) -> SimulationRunState:
