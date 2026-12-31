@@ -1818,16 +1818,9 @@ def stop_simulation():
                 "error": t('api.requireSimulationId')
             }), 400
         
+        # 仅由 Runner 同步状态。关闭访谈进程不改变已完成的推演结果。
         run_state = SimulationRunner.stop_simulation(simulation_id)
-        
-        # 更新模拟状态
-        manager = SimulationManager()
-        state = manager.get_simulation(simulation_id)
-        if state:
-            state.status = SimulationStatus.STOPPED
-            state.error = None
-            manager._save_simulation_state(state)
-        
+
         return jsonify({
             "success": True,
             "data": run_state.to_dict()
@@ -1848,14 +1841,6 @@ def stop_simulation():
         
     except Exception as e:
         logger.error(f"停止模拟失败: {str(e)}")
-        simulation_id = (request.get_json(silent=True) or {}).get('simulation_id')
-        if simulation_id:
-            manager = SimulationManager()
-            state = manager.get_simulation(simulation_id)
-            if state:
-                state.status = SimulationStatus.FAILED
-                state.error = str(e)
-                manager._save_simulation_state(state)
         return jsonify({
             "success": False,
             "error": str(e),

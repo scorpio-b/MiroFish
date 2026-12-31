@@ -2,7 +2,10 @@
 from types import SimpleNamespace
 
 import pytest
+from flask import Flask
 
+from app.api import simulation as simulation_api
+from app.services.simulation_manager import SimulationManager
 from app.services.simulation_runner import (
     RunnerStatus, SimulationRunner as Runner, SimulationRunState, ZepGraphMemoryManager,
 )
@@ -106,3 +109,36 @@ def test_invalid_utf8_rejected_at_end(tmp_path):
     path.write_bytes(b'{"agent_name":"\xe9')
     with pytest.raises(ValueError, match="活动日志损坏"):
         Runner._read_action_log(path, 0, SimulationRunState("sim_bad"), "twitter", final=True)
+
+
+@pytest.mark.parametrize("initial, expected, close_error", [
+    (RunnerStatus.RUNNING, RunnerStatus.STOPPED, False),
+    (RunnerStatus.COMPLETED, RunnerStatus.COMPLETED, False),
+    (RunnerStatus.COMPLETED, RunnerStatus.COMPLETED, True),
+])
+def test_stop_endpoint_preserves_runner_result(tmp_path, monkeypatch, initial, expected, close_error):
+    monkeypatch.setattr(SimulationManager, "SIMULATION_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(Runner, "RUN_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(Runner, "_run_states", {})
+    sid = SimulationManager().create_simulation("p", "graph").simulation_id
+    Runner._save_run_state(SimulationRunState(sid, runner_status=initial))
+    Runner._sync_simulation_status(sid, initial)
+    monkeypatch.setattr(Runner, "_processes", {sid: SimpleNamespace(poll=lambda: None)})
+    calls = []
+
+    def close(process, simulation_id):
+        calls.append(simulation_id)
+        if close_error:
+            raise RuntimeError("interview did not exit")
+
+    monkeypatch.setattr(Runner, "_terminate_process", close)
+    with Flask(__name__).test_request_context("/stop", method="POST", json={"simulation_id": sid}):
+        response = simulation_api.stop_simulation()
+        if close_error:
+            assert response[1] == 500
+        else:
+            assert response.get_json()["data"]["runner_status"] == expected.value
+    assert calls == [sid]
+    Runner._run_states.clear()
+    assert Runner.get_run_state(sid).runner_status == expected
+    assert SimulationManager().get_simulation(sid).status.value == expected.value
