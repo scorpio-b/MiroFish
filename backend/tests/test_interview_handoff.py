@@ -116,6 +116,28 @@ def test_cleanup_keeps_first_local_failure_on_disk(tmp_path, monkeypatch):
         assert run.runner_status == RunnerStatus.FAILED
         assert meta.status.value == "failed"
         assert not run.memory_run
+        assert sid not in Runner._manual_stop_requests
+
+
+def test_stop_after_process_loss_keeps_persisted_monitor_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(SimulationManager, "SIMULATION_DATA_DIR", str(tmp_path))
+    sid = SimulationManager().create_simulation("p", "graph").simulation_id
+    monkeypatch.setattr(Runner, "RUN_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(Runner, "_run_states", {})
+    primary = "双平台推演缺少结束标记，无法确认活动完整"
+    Runner._save_run_state(SimulationRunState(sid, runner_status=RunnerStatus.STOPPING, error=primary))
+    Runner._sync_simulation_status(sid, RunnerStatus.STOPPING, primary)
+    monkeypatch.setattr(ZepGraphMemoryManager, "stop_updater", lambda _: pytest.fail("no updater"))
+    for error in (RuntimeError, ValueError):
+        Runner._run_states.clear()
+        with pytest.raises(error):
+            Runner.stop_simulation(sid)
+        Runner._run_states.clear()
+        run = Runner.get_run_state(sid)
+        meta = SimulationManager().get_simulation(sid)
+        assert run.error == meta.error == primary
+        assert run.runner_status == RunnerStatus.FAILED and meta.status.value == "failed"
+        assert not run.memory_run and sid not in Runner._manual_stop_requests
 
 
 @pytest.mark.parametrize("platform", ["twitter", "reddit"])

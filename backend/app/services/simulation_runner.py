@@ -1003,6 +1003,7 @@ class SimulationRunner:
                     return state
 
             pending_updater = ZepGraphMemoryManager.get_updater(simulation_id)
+            was_failed = state.runner_status == RunnerStatus.FAILED
             retrying_finalization = (
                 pending_updater is not None
                 and state.runner_status in {
@@ -1074,10 +1075,13 @@ class SimulationRunner:
             # the same barrier synchronously in this request.
             with cls._finalization_lock(simulation_id):
                 state = cls.get_run_state(simulation_id) or state
-                receipt = None
+                cloud_recovered = False
                 if cls._graph_memory_enabled.get(simulation_id, False):
                     try:
                         receipt = ZepGraphMemoryManager.stop_updater(simulation_id)
+                        # 仅保留原有云端写回器重试成功的语义。重启后没有写回器
+                        # 或本地单独收尾拿到回执，都不能证明监控已签收日志尾部。
+                        cloud_recovered = was_failed and retrying_finalization and receipt is None
                         cls._graph_memory_enabled.pop(simulation_id, None)
                     except Exception as error:
                         logger.error("停止图谱记忆更新器失败: simulation_id=%s, error=%s", simulation_id, error)
@@ -1092,9 +1096,9 @@ class SimulationRunner:
                             RunnerStatus.FAILED,
                             state.error,
                         )
+                        cls._manual_stop_requests.discard(simulation_id)
                         raise RuntimeError(state.error) from error
-                # 本地清理拿到的回执不能代替监控线程对日志尾部的签收。
-                if receipt is not None and state.error:
+                if state.error and not cloud_recovered:
                     state.runner_status = RunnerStatus.FAILED
                 else:
                     state.runner_status = RunnerStatus.STOPPED
