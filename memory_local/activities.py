@@ -66,7 +66,8 @@ class Activities:
             await asyncio.gather(*tuple(self.workers.values()), return_exceptions=True)
 
     async def request(self, registry, action, data):
-        scope = {key: data[key] for key in ("graph_id", "simulation_id", "run_id")}
+        keys = ("graph_id",) if action == "integrity" else ("graph_id", "simulation_id", "run_id")
+        scope = {key: data[key] for key in keys}
         if not all(isinstance(v, str) and v.strip() for v in scope.values()):
             raise ValueError("Missing activity identity")
         graph = scope["graph_id"]

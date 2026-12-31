@@ -36,24 +36,27 @@ def _local_preflight(project, simulation_id, run):
     if ZepGraphMemoryManager.get_simulation_ids_for_graph(project.graph_id):
         return jsonify(success=False, error="图谱仍有活动待写入"), 409
     receipt = run.memory_run
-    if isinstance(receipt, dict) and len(receipt) == 1 and receipt.get("enabled") is False:
-        return None
-    if not (isinstance(receipt, dict) and receipt.get("enabled") is True
+    disabled = isinstance(receipt, dict) and len(receipt) == 1 and receipt.get("enabled") is False
+    if not disabled and not (isinstance(receipt, dict) and receipt.get("enabled") is True
             and receipt.get("graph_id") == project.graph_id
             and receipt.get("simulation_id") == simulation_id
             and isinstance(receipt.get("run_id"), str) and receipt["run_id"].strip()
             and type(receipt.get("count")) is int and receipt["count"] >= 0):
         return jsonify(success=False, error="本局缺少完整的写回凭据，请先核验，未自动重发"), 409
-    scope = {key: receipt[key] for key in ("graph_id", "simulation_id", "run_id")}
     try:
         client = local_for_project(project)
+        # 本局未写入不代表同图其他局的写入已经完成。
+        if not client.check_activity_graph({"graph_id": project.graph_id}):
+            return jsonify(success=False, error="本地图谱写回未核实，未自动重发"), 409
+        if disabled:
+            return None
+        scope = {key: receipt[key] for key in ("graph_id", "simulation_id", "run_id")}
         rows = client.list_activities(scope)
         confirmed = isinstance(rows, list) and all(
             isinstance(row, dict) and row.get("status") == "verified" and row.get("episode")
             and type(row.get("count")) is int and row["count"] > 0 for row in rows
         )
-        if (not confirmed or sum(row["count"] for row in rows) != receipt["count"]
-                or not client.check_activity_graph(scope)):
+        if not confirmed or sum(row["count"] for row in rows) != receipt["count"]:
             return jsonify(success=False, error="本地图谱写回未核实，未自动重发"), 409
     except (httpx.HTTPError, ValueError, RuntimeError):
         return jsonify(success=False, error="暂时无法核验本地记忆服务，请稍后再试"), 503

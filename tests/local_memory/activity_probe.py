@@ -54,6 +54,7 @@ class Probe(unittest.TestCase):
         client.batch.process(batch_id=uid)
         wait(lambda: client.batch.get(batch_id=uid).status == "succeeded")
         self.assertTrue(client.check_activity_graph(self.scope))
+        self.assertTrue(client.check_activity_graph({"graph_id": "story"}))
         with self.assertRaises(httpx.HTTPStatusError):
             foreign.submit_activity(self.scope, payload())
         client.submit_activity(self.scope, payload(text="断电"))
@@ -89,6 +90,10 @@ class Probe(unittest.TestCase):
         self.assertEqual(rows[2]["status"], "queued")
         self.assertEqual(rows[1]["failure_stage"], "claimed")
         self.assertEqual(rows[1]["failure_type"], "TimeoutError")
+        self.assertFalse(client.check_activity_graph({"graph_id": "story"}))
+        client.graph.create(graph_id="other", name="unrelated")
+        self.assertTrue(client.check_activity_graph({"graph_id": "other"}))
+        client.graph.delete(graph_id="other")
         # 'review' is visible before a scheduled read-back exits. A busy
         # worker must still reject deletion; only retry a definite conflict.
         def retire():

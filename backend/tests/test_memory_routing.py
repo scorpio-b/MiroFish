@@ -267,6 +267,8 @@ def test_official_writeback_checks_receipts(local, monkeypatch, failure):
     ("lost_tail", 409), ("missing", 409), ("different_run", 409), ("bad_flag", 409),
     ("queued", 409), ("review", 409), ("empty", 409), ("missing_source", 409),
     ("offline", 503), ("disabled", 200), ("verified", 200), ("busy_graph", 409),
+    ("disabled_offline", 503), ("disabled_missing_source", 409),
+    ("disabled_queued", 409), ("disabled_review", 409),
 ])
 def test_restart_report_barrier(local, tmp_path, monkeypatch, case, status):
     from types import SimpleNamespace
@@ -292,7 +294,7 @@ def test_restart_report_barrier(local, tmp_path, monkeypatch, case, status):
         receipt = None
     elif case == "bad_flag":
         receipt = {"enabled": 0}
-    elif case == "disabled":
+    elif case.startswith("disabled"):
         receipt = {"enabled": False}
     initial = RunnerStatus.STOPPING if case == "lost_tail" else RunnerStatus.COMPLETED
     Runner._save_run_state(SimulationRunState(sid, runner_status=initial, memory_run=receipt))
@@ -304,11 +306,13 @@ def test_restart_report_barrier(local, tmp_path, monkeypatch, case, status):
 
     def read(self, route, **params):
         calls.append(route)
-        assert params == scope
-        if case == "offline":
+        assert params == ({"graph_id": local.graph_id} if route == "activity/integrity" else scope)
+        if case in ("offline", "disabled_offline"):
             raise httpx.ConnectError("offline")
         if route == "activity/integrity":
-            return dict(complete=case != "missing_source")
+            return dict(complete=case not in (
+                "missing_source", "disabled_missing_source", "disabled_queued", "disabled_review",
+            ))
         assert route == "activity/list"
         if case == "empty":
             return []
@@ -331,7 +335,9 @@ def test_restart_report_barrier(local, tmp_path, monkeypatch, case, status):
         if status == 200:
             assert response.get_json()["data"]["already_generated"]
     assert cached == ([sid] if status == 200 else [])
-    if case in ("lost_tail", "missing", "disabled", "different_run", "bad_flag", "busy_graph"):
+    if case.startswith("disabled"):
+        assert calls == ["activity/integrity"] * (1 if status == 200 else 2)
+    if case in ("lost_tail", "missing", "different_run", "bad_flag", "busy_graph"):
         assert calls == []
 
 
