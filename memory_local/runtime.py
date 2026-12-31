@@ -27,6 +27,13 @@ from .service import serve
 
 logger = logging.getLogger(__name__)
 MEMORY_TIMEOUT = 90
+MAX_MODEL_READ_SECONDS = 240
+
+
+def _model_timeout(limit: int) -> httpx.Timeout:
+    # 长输出沿用 develop 的每秒 96 Token 估算，只放宽读取，不改变连接和写入超时。
+    read = min(MAX_MODEL_READ_SECONDS, max(MEMORY_TIMEOUT, limit / 96))
+    return httpx.Timeout(MEMORY_TIMEOUT, read=read)
 
 
 def memory_model_client(*, api_key: str, base_url: str) -> AsyncOpenAI:
@@ -59,7 +66,8 @@ class GraphJSONClient(OpenAIGenericClient):
         for attempt in (1, 2):
             result = await self.client.chat.completions.create(
                 model=model or self.model, messages=prompt, temperature=self.temperature,
-                response_format=self._build_response_format(response_model), max_tokens=limit)
+                response_format=self._build_response_format(response_model), max_tokens=limit,
+                timeout=_model_timeout(limit))
             choice = result.choices[0]
             if getattr(choice.message, "refusal", None):
                 raise ValueError("Graph response refused")

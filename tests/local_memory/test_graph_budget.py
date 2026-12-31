@@ -1,7 +1,11 @@
 """Single explicit length recovery in the Graphiti client; no network calls."""
+import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from openai import APITimeoutError
 
 from memory_local.runtime import GraphJSONClient, LLMConfig, memory_model_client
 
@@ -29,6 +33,39 @@ class TestGraphBudget(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.max_retries, 0)
             self.assertEqual(client.timeout, 90)
 
+    async def test_sdk_uses_bounded_read_window_without_replaying_timeouts(self):
+        # Inject elapsed time at HTTP transport, including B33 #237. No real sleeps.
+        sent = []
+        delays = iter([103.894, 103.894, 241])
+
+        async def handle(request):
+            settings = request.extensions["timeout"]
+            sent.append((json.loads(request.content)["max_tokens"], settings))
+            if next(delays) > settings["read"]:
+                raise httpx.ReadTimeout("fixture", request=request)
+            return httpx.Response(200, json={
+                "id": "offline", "object": "chat.completion", "model": "deepseek-flash",
+                "created": 1, "choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "{}"}}],
+            })
+
+        with patch("memory_local.runtime.httpx") as transport:
+            transport.AsyncClient.side_effect = lambda **kw: httpx.AsyncClient(
+                transport=httpx.MockTransport(handle), **kw)
+            client = memory_model_client(api_key="offline", base_url="http://127.0.0.1:1/v1")
+        async with client:
+            self.adapter = GraphJSONClient(config=LLMConfig(model="deepseek-flash", temperature=0),
+                                           client=client, structured_output_mode="json_object", max_tokens=4096)
+            self.assertEqual(await self.call(16384), {})
+            for limit in (4096, 32768):
+                with self.assertRaises(APITimeoutError):
+                    await self.call(limit)
+        self.assertEqual([n for n, _ in sent], [16384, 4096, 32768])
+        self.assertEqual([s["read"] for _, s in sent], [16384 / 96, 90, 240])
+        for _, settings in sent:
+            for field in ("connect", "write", "pool"):
+                self.assertEqual(settings[field], 90)
+
     async def test_b30_receipt_with_synthetic_content(self):
         # Same counts as B30 #102; even valid-looking partial JSON is not a result.
         partial = self.reply("length", '{"done":false}', inputs=6028, used=16384)
@@ -37,6 +74,8 @@ class TestGraphBudget(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.call(16384), {"done": True})
         first, second = [call.kwargs for call in self.send.await_args_list]
         self.assertEqual(first["max_tokens"], 16384)
+        self.assertEqual(first.pop("timeout").read, 16384 / 96)
+        self.assertEqual(second.pop("timeout").read, 20480 / 96)
         self.assertEqual(second, dict(first, max_tokens=20480))
         self.assertIn("next_limit=20480", str(logs.output))
 
