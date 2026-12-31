@@ -19,6 +19,7 @@ from enum import Enum
 from queue import Queue
 
 from ..config import Config
+from ..utils.atomic_file import atomic_write
 from ..utils.logger import get_logger
 from ..utils.locale import get_locale, set_locale
 from ..utils.zep import (
@@ -151,6 +152,8 @@ class SimulationRunState:
     
     # 进程ID（用于停止）
     process_pid: Optional[int] = None
+    # None 不是关闭写回：旧局、尚未排空和异常退出都不能凭停止状态放行。
+    memory_run: Optional[dict] = None
     
     def add_action(self, action: AgentAction):
         """添加动作到最近动作列表"""
@@ -198,6 +201,7 @@ class SimulationRunState:
         result = self.to_dict()
         result["recent_actions"] = [a.to_dict() for a in self.recent_actions]
         result["rounds_count"] = len(self.rounds)
+        result["memory_run"] = self.memory_run
         return result
 
 
@@ -331,6 +335,7 @@ class SimulationRunner:
                 completed_at=data.get("completed_at"),
                 error=data.get("error"),
                 process_pid=data.get("process_pid"),
+                memory_run=data.get("memory_run"),
             )
             
             # 加载最近动作
@@ -362,8 +367,7 @@ class SimulationRunner:
         
         data = state.to_detail_dict()
         
-        with open(state_file, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        atomic_write(state_file, json.dumps(data, ensure_ascii=False, indent=2))
         
         cls._run_states[state.simulation_id] = state
     
@@ -415,6 +419,7 @@ class SimulationRunner:
         state = SimulationRunState(
             simulation_id=simulation_id,
             runner_status=RunnerStatus.STARTING,
+            memory_run=None if enable_graph_memory_update else {"enabled": False},
             total_rounds=total_rounds,
             total_simulation_hours=total_hours,
             started_at=datetime.now().isoformat(),
@@ -737,7 +742,10 @@ class SimulationRunner:
                             RunnerStatus.STOPPING,
                         )
                         try:
-                            ZepGraphMemoryManager.stop_updater(simulation_id)
+                            receipt = ZepGraphMemoryManager.stop_updater(simulation_id)
+                            # 只有正常读完尾部的监控线程能签收；重启后单独调用 stop 不行。
+                            if monitor_error is None and desired_status != RunnerStatus.FAILED:
+                                state.memory_run = receipt
                             cls._graph_memory_enabled.pop(simulation_id, None)
                             logger.info(
                                 "已停止图谱记忆更新: simulation_id=%s",
@@ -818,6 +826,8 @@ class SimulationRunner:
         graph_updater = None
         if graph_memory_enabled:
             graph_updater = ZepGraphMemoryManager.get_updater(state.simulation_id)
+            if graph_updater is None:
+                raise RuntimeError("活动写回器已丢失，无法确认日志完整")
         
         try:
             # A writer may pause in the middle of a UTF-8 character. Decode only

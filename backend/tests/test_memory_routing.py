@@ -261,3 +261,111 @@ def test_official_writeback_checks_receipts(local, monkeypatch, failure):
         updater._wait_for_pending_episodes()
         assert len(polls) == 2 and updater.get_stats()["pending_episode_count"] == 0
     assert len(writes) == 3
+
+
+@pytest.mark.parametrize("case, status", [
+    ("lost_tail", 409), ("missing", 409), ("different_run", 409), ("bad_flag", 409),
+    ("queued", 409), ("review", 409), ("empty", 409), ("missing_source", 409),
+    ("offline", 503), ("disabled", 200), ("verified", 200),
+])
+def test_restart_report_barrier(local, tmp_path, monkeypatch, case, status):
+    from types import SimpleNamespace
+    from flask import Flask
+    from app.api import report
+    from app.models.project import ProjectStatus
+    from app.services.simulation_manager import SimulationManager
+    from app.services.simulation_runner import RunnerStatus, SimulationRunState, SimulationRunner as Runner
+    from app.utils.local_memory import LocalMemoryClient
+
+    monkeypatch.setattr(SimulationManager, "SIMULATION_DATA_DIR", str(tmp_path / "sims"))
+    monkeypatch.setattr(Runner, "RUN_STATE_DIR", SimulationManager.SIMULATION_DATA_DIR)
+    monkeypatch.setattr(Runner, "_run_states", {})
+    local.status = ProjectStatus.GRAPH_COMPLETED
+    local.simulation_requirement = "交班"
+    ProjectManager.save_project(local)
+    sid = SimulationManager().create_simulation(local.project_id, local.graph_id).simulation_id
+    scope = dict(graph_id=local.graph_id, simulation_id=sid, run_id="r")
+    receipt = dict(scope, enabled=True, count=1)
+    if case == "different_run":
+        receipt["simulation_id"] = "different"
+    elif case in ("missing", "lost_tail"):
+        receipt = None
+    elif case == "bad_flag":
+        receipt = {"enabled": 0}
+    elif case == "disabled":
+        receipt = {"enabled": False}
+    initial = RunnerStatus.STOPPING if case == "lost_tail" else RunnerStatus.COMPLETED
+    Runner._save_run_state(SimulationRunState(sid, runner_status=initial, memory_run=receipt))
+    Runner._run_states.clear()
+    if case == "lost_tail":
+        Runner.stop_simulation(sid)
+        Runner._run_states.clear()
+    calls, cached = [], []
+
+    def read(self, route, **params):
+        calls.append(route)
+        assert params == scope
+        if case == "offline":
+            raise httpx.ConnectError("offline")
+        if route == "activity/integrity":
+            return dict(complete=case != "missing_source")
+        assert route == "activity/list"
+        if case == "empty":
+            return []
+        return [dict(status=case if case in ("queued", "review") else "verified", count=1, episode="e")]
+
+    def cache(key):
+        cached.append(key)
+        return SimpleNamespace(report_id="saved", status=report.ReportStatus.COMPLETED)
+
+    monkeypatch.setattr(LocalMemoryClient, "_request", read)
+    monkeypatch.setattr(report.ReportManager, "get_report_by_simulation", cache)
+    monkeypatch.setattr(report, "TaskManager", lambda: pytest.fail("unexpected report task"))
+    app = Flask(__name__)
+    app.add_url_rule("/generate", view_func=report.generate_report, methods=["POST"])
+    for force in ([False] if status == 200 else [False, True]):
+        response = app.test_client().post("/generate", json={"simulation_id": sid, "force_regenerate": force})
+        assert response.status_code == status
+        if status == 200:
+            assert response.get_json()["data"]["already_generated"]
+    assert cached == ([sid] if status == 200 else [])
+    if case in ("lost_tail", "missing", "disabled", "different_run", "bad_flag"):
+        assert calls == []
+
+
+def test_local_drain_returns_receipt_only_after_final_log(local, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.services.simulation_runner import (
+        RunnerStatus, SimulationRunState, SimulationRunner as Runner, ZepGraphMemoryManager as Updates,
+    )
+    from app.utils.local_memory import LocalMemoryClient
+
+    sid = "sim_tail"
+    calls = []
+
+    def request(self, route, **params):
+        calls.append((route, params["run_id"]))
+        if route == "activity/submit":
+            return {"item_id": "item"}
+        assert route == "activity/list"
+        return [dict(item_id="item", episode="episode", status="verified")]
+
+    monkeypatch.setattr(LocalMemoryClient, "_request", request)
+    monkeypatch.setattr(Updates, "_updaters", {})
+    monkeypatch.setattr(Runner, "_processes", {sid: SimpleNamespace(poll=lambda: 0, wait=lambda: 0)})
+    monkeypatch.setattr(Runner, "_graph_memory_enabled", {sid: True})
+    monkeypatch.setattr(Runner, "_run_states", {sid: SimulationRunState(sid)})
+    monkeypatch.setattr(Runner, "_sync_simulation_status", lambda *_: None)
+    monkeypatch.setattr(Runner, "RUN_STATE_DIR", str(tmp_path))
+    log = tmp_path / sid / "twitter" / "actions.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text('{"agent_id":1,"agent_name":"甲","action_type":"CREATE_POST","action_args":{"content":"交班"}}')
+    updater = Updates.create_updater(sid, local.graph_id)
+    updater.SEND_INTERVAL = 0
+    Runner._monitor_simulation(sid)
+    Runner._run_states.clear()
+    state = Runner.get_run_state(sid)
+    assert state.runner_status == RunnerStatus.COMPLETED
+    run_id = updater.client.graph.run_id
+    assert state.memory_run == dict(enabled=True, graph_id=local.graph_id, simulation_id=sid, run_id=run_id, count=1)
+    assert calls == [("activity/submit", run_id), ("activity/list", run_id)]

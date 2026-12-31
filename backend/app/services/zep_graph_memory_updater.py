@@ -349,6 +349,11 @@ class ZepGraphMemoryUpdater:
                    f"items_sent={self._total_items_sent}, "
                    f"failed={self._failed_count}, "
                    f"skipped={self._skipped_count}")
+        if isinstance(self.client, LocalMemoryClient):
+            if self._total_items_sent != self._total_activities:
+                raise RuntimeError("本地活动接收与写回数量不一致")
+            return dict(enabled=True, graph_id=self.graph_id, simulation_id=self.simulation_id,
+                        run_id=self.client.graph.run_id, count=self._total_items_sent)
     
     def add_activity(self, activity: AgentActivity):
         """
@@ -746,11 +751,12 @@ class ZepGraphMemoryManager:
         # polling. Crucially, only remove the updater after a successful drain;
         # on failure it remains visible to report/deletion barriers and can be
         # stopped again.
-        updater.stop()
+        receipt = updater.stop()
         with cls._lock:
             if cls._updaters.get(simulation_id) is updater:
                 cls._updaters.pop(simulation_id, None)
         logger.info(f"已停止图谱记忆更新器: simulation_id={simulation_id}")
+        return receipt
     
     # 防止 stop_all 重复调用的标志
     _stop_all_done = False

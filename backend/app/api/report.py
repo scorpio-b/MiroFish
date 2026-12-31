@@ -6,6 +6,7 @@ Report API路由
 import os
 import traceback
 import threading
+import httpx
 from flask import request, jsonify, send_file
 
 from . import report_bp
@@ -17,6 +18,7 @@ from ..services.zep_graph_memory_updater import ZepGraphMemoryManager
 from ..models.project import ProjectManager, ProjectStatus
 from ..models.task import TaskManager, TaskStatus
 from ..utils.logger import get_logger
+from ..utils.memory_backend import local_for_project
 from ..utils.locale import t, get_locale, set_locale
 from ..utils.zep_lifecycle import (
     graph_lifecycle_lock,
@@ -28,6 +30,35 @@ logger = get_logger('mirofish.api.report')
 
 
 # ============== 报告生成接口 ==============
+
+def _local_preflight(project, simulation_id, run):
+    """锁内核对本局收尾凭据和整张图，不能只凭 STOPPED 或空的活动列表。"""
+    if ZepGraphMemoryManager.get_simulation_ids_for_graph(project.graph_id):
+        return jsonify(success=False, error="图谱仍有活动待写入"), 409
+    receipt = run.memory_run
+    if isinstance(receipt, dict) and len(receipt) == 1 and receipt.get("enabled") is False:
+        return None
+    if not (isinstance(receipt, dict) and receipt.get("enabled") is True
+            and receipt.get("graph_id") == project.graph_id
+            and receipt.get("simulation_id") == simulation_id
+            and isinstance(receipt.get("run_id"), str) and receipt["run_id"].strip()
+            and type(receipt.get("count")) is int and receipt["count"] >= 0):
+        return jsonify(success=False, error="本局缺少完整的写回凭据，请先核验，未自动重发"), 409
+    scope = {key: receipt[key] for key in ("graph_id", "simulation_id", "run_id")}
+    try:
+        client = local_for_project(project)
+        rows = client.list_activities(scope)
+        confirmed = isinstance(rows, list) and all(
+            isinstance(row, dict) and row.get("status") == "verified" and row.get("episode")
+            and type(row.get("count")) is int and row["count"] > 0 for row in rows
+        )
+        if (not confirmed or sum(row["count"] for row in rows) != receipt["count"]
+                or not client.check_activity_graph(scope)):
+            return jsonify(success=False, error="本地图谱写回未核实，未自动重发"), 409
+    except (httpx.HTTPError, ValueError, RuntimeError):
+        return jsonify(success=False, error="暂时无法核验本地记忆服务，请稍后再试"), 503
+    return None
+
 
 @report_bp.route('/generate', methods=['POST'])
 def generate_report():
@@ -207,6 +238,11 @@ def generate_report():
                         "required before generating a report"
                     ),
                 }), 409
+
+            if getattr(refreshed_project, "memory_backend", "zep") == "local":
+                blocked = _local_preflight(refreshed_project, simulation_id, refreshed_run_state)
+                if blocked is not None:
+                    return blocked
 
             # Cached-report reuse is now part of the same atomic barrier, so a
             # concurrent rerun cannot make the returned report stale between

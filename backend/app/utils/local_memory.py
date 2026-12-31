@@ -32,7 +32,8 @@ class LocalMemoryClient:
         return self._request("activity/list", **scope)
 
     def check_activity_graph(self, scope):
-        return self._request("activity/integrity", **scope).get("complete") is True
+        result = self._request("activity/integrity", **scope)
+        return isinstance(result, dict) and result.get("complete") is True
 
     def _request(self, route, **body):
         # A native search may keep computing after the HTTP reader disconnects.
@@ -73,13 +74,14 @@ class LocalGraphs:
         self.node = LocalPages(request, "nodes")
         self.edge = LocalPages(request, "edges")
         self._scope = None
+        self.run_id = uuid4().hex
         self._offsets = {"twitter": 0, "reddit": 0}
 
     def add(self, *, graph_id, data, created_at, metadata, type, source_description):
         """One official simulation updater owns one local run, including both platforms."""
         simulation = metadata["simulation_id"]
         if self._scope is None:
-            self._scope = dict(graph_id=graph_id, simulation_id=simulation, run_id=uuid4().hex)
+            self._scope = dict(graph_id=graph_id, simulation_id=simulation, run_id=self.run_id)
         if graph_id != self._scope["graph_id"] or simulation != self._scope["simulation_id"]:
             raise ValueError("Local activity owner changed")
         platform = metadata["platform"]
