@@ -378,7 +378,8 @@ class SimulationRunner:
         platform: str = "parallel",  # twitter / reddit / parallel
         max_rounds: int = None,  # 最大模拟轮数（可选，用于截断过长的模拟）
         enable_graph_memory_update: bool = False,  # 是否将活动更新到Zep图谱
-        graph_id: str = None  # Zep图谱ID（启用图谱更新时必需）
+        graph_id: str = None,
+        restart_started_at: Optional[str] = None,
     ) -> SimulationRunState:
         """
         启动模拟
@@ -425,9 +426,13 @@ class SimulationRunner:
             started_at=datetime.now().isoformat(),
         )
         
-        # Atomically claim this simulation ID. The expensive updater/process
-        # startup happens after releasing the lock, while the persisted
-        # STARTING state makes every concurrent start fail closed.
+        if enable_graph_memory_update and not graph_id:
+            raise ValueError("启用图谱记忆更新时必须提供 graph_id")
+        script_path = os.path.join(cls.SCRIPTS_DIR, f"run_{platform}_simulation.py")
+        if platform not in ("twitter", "reddit", "parallel") or not os.path.isfile(script_path):
+            raise ValueError(f"模拟脚本不可用: {script_path}")
+
+        # 在同一把锁内复核原局、归档和占用 ID，防止并发请求都通过预检。
         with cls._finalization_lock(simulation_id):
             existing = cls.get_run_state(simulation_id)
             active_statuses = {
@@ -441,18 +446,21 @@ class SimulationRunner:
                 or (existing and existing.runner_status in active_statuses)
             ) or ZepGraphMemoryManager.get_updater(simulation_id) is not None:
                 raise ValueError(f"模拟已在运行或结束处理中: {simulation_id}")
-            if platform == "parallel" and any(
-                os.path.exists(os.path.join(sim_dir, p, "actions.jsonl"))
-                for p in ("twitter", "reddit")
-            ):
-                raise ValueError("已有推演日志，不能在原日志上追加新一轮推演")
+            if restart_started_at:
+                if cls.check_env_alive(simulation_id):
+                    raise ValueError("访谈环境尚未关闭")
+                if (not existing or existing.started_at != restart_started_at
+                        or existing.runner_status not in {
+                            RunnerStatus.COMPLETED, RunnerStatus.STOPPED, RunnerStatus.FAILED,
+                        }):
+                    raise ValueError("原局状态已改变，不能重开")
+                if not cls.cleanup_simulation_logs(simulation_id)["success"]:
+                    raise ValueError("推演或访谈环境尚未关闭")
+            elif existing or any(os.path.exists(os.path.join(sim_dir, name)) for name in cls._RUN_FILES):
+                raise ValueError("已有推演日志或运行记录，不能在原局上追加推演")
             cls._save_run_state(state)
-        
-        # 如果启用图谱记忆更新，创建更新器
+
         if enable_graph_memory_update:
-            if not graph_id:
-                raise ValueError("启用图谱记忆更新时必须提供 graph_id")
-            
             try:
                 ZepGraphMemoryManager.create_updater(simulation_id, graph_id)
                 cls._graph_memory_enabled[simulation_id] = True
@@ -473,43 +481,8 @@ class SimulationRunner:
         else:
             cls._graph_memory_enabled[simulation_id] = False
         
-        # 确定运行哪个脚本（脚本位于 backend/scripts/ 目录）
-        if platform == "twitter":
-            script_name = "run_twitter_simulation.py"
-            state.twitter_running = True
-        elif platform == "reddit":
-            script_name = "run_reddit_simulation.py"
-            state.reddit_running = True
-        else:
-            script_name = "run_parallel_simulation.py"
-            state.twitter_running = True
-            state.reddit_running = True
-        
-        script_path = os.path.join(cls.SCRIPTS_DIR, script_name)
-        
-        if not os.path.exists(script_path):
-            cleanup_error = None
-            if cls._graph_memory_enabled.get(simulation_id, False):
-                try:
-                    ZepGraphMemoryManager.stop_updater(simulation_id)
-                    cls._graph_memory_enabled.pop(simulation_id, None)
-                except Exception as error:
-                    cleanup_error = error
-            state.runner_status = RunnerStatus.FAILED
-            state.twitter_running = False
-            state.reddit_running = False
-            state.error = f"脚本不存在: {script_path}"
-            if cleanup_error is not None:
-                state.error += f"; Zep图谱写入清理失败: {cleanup_error}"
-            with cls._finalization_lock(simulation_id):
-                cls._save_run_state(state)
-                cls._sync_simulation_status(
-                    simulation_id,
-                    RunnerStatus.FAILED,
-                    state.error,
-                )
-            raise ValueError(state.error)
-        
+        state.twitter_running = platform in ("twitter", "parallel")
+        state.reddit_running = platform in ("reddit", "parallel")
         # 创建动作队列
         action_queue = Queue()
         cls._action_queues[simulation_id] = action_queue
@@ -1426,90 +1399,37 @@ class SimulationRunner:
         
         return result
     
+    _RUN_FILES = (
+        "run_state.json", "simulation.log", "stdout.log", "stderr.log", "env_status.json",
+        "twitter/actions.jsonl", "reddit/actions.jsonl",
+        *(f"{platform}_simulation.db{suffix}" for platform in ("twitter", "reddit")
+          for suffix in ("", "-shm", "-wal", "-journal")),
+    )
+
     @classmethod
     def cleanup_simulation_logs(cls, simulation_id: str) -> Dict[str, Any]:
-        """
-        清理模拟的运行日志（用于强制重新开始模拟）
-        
-        会删除以下文件：
-        - run_state.json
-        - twitter/actions.jsonl
-        - reddit/actions.jsonl
-        - simulation.log
-        - stdout.log / stderr.log
-        - twitter_simulation.db（模拟数据库）
-        - reddit_simulation.db（模拟数据库）
-        - env_status.json（环境状态）
-        
-        注意：不会删除配置文件（simulation_config.json）和 profile 文件
-        
-        Args:
-            simulation_id: 模拟ID
-            
-        Returns:
-            清理结果信息
-        """
-        import shutil
+        """仅在持有收尾锁且已确认重开时归档；拒绝启动不删除历史。"""
+        import tempfile
+        from pathlib import Path
 
         if simulation_id in cls._processes:
             return {"success": False, "pending": True, "errors": ["推演或访谈环境尚未关闭"]}
-        
-        sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
-        
-        if not os.path.exists(sim_dir):
-            return {"success": True, "message": "模拟目录不存在，无需清理"}
-        
-        cleaned_files = []
-        errors = []
-        
-        # 要删除的文件列表（包括数据库文件）
-        files_to_delete = [
-            "run_state.json",
-            "simulation.log",
-            "stdout.log",
-            "stderr.log",
-            "twitter_simulation.db",  # Twitter 平台数据库
-            "reddit_simulation.db",   # Reddit 平台数据库
-            "env_status.json",        # 环境状态文件
-        ]
-        
-        # 要删除的目录列表（包含动作日志）
-        dirs_to_clean = ["twitter", "reddit"]
-        
-        # 删除文件
-        for filename in files_to_delete:
-            file_path = os.path.join(sim_dir, filename)
-            if os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                    cleaned_files.append(filename)
-                except Exception as e:
-                    errors.append(f"删除 {filename} 失败: {str(e)}")
-        
-        # 清理平台目录中的动作日志
-        for dir_name in dirs_to_clean:
-            dir_path = os.path.join(sim_dir, dir_name)
-            if os.path.exists(dir_path):
-                actions_file = os.path.join(dir_path, "actions.jsonl")
-                if os.path.exists(actions_file):
-                    try:
-                        os.remove(actions_file)
-                        cleaned_files.append(f"{dir_name}/actions.jsonl")
-                    except Exception as e:
-                        errors.append(f"删除 {dir_name}/actions.jsonl 失败: {str(e)}")
-        
-        # 清理内存中的运行状态
-        if simulation_id in cls._run_states:
-            del cls._run_states[simulation_id]
-        
-        logger.info(f"清理模拟日志完成: {simulation_id}, 删除文件: {cleaned_files}")
-        
-        return {
-            "success": len(errors) == 0,
-            "cleaned_files": cleaned_files,
-            "errors": errors if errors else None
-        }
-    
+
+        directory = Path(cls.RUN_STATE_DIR) / simulation_id
+        archive = Path(tempfile.mkdtemp(prefix="previous-", dir=directory))
+        moved = []
+        try:
+            for name in cls._RUN_FILES:
+                if (directory / name).exists():
+                    (archive / name).parent.mkdir(exist_ok=True)
+                    (directory / name).rename(archive / name)
+                    moved.append(name)
+        except OSError:
+            for name in reversed(moved):
+                (archive / name).rename(directory / name)
+            raise
+        cls._run_states.pop(simulation_id, None)
+        return {"success": True, "cleaned_files": moved, "errors": None}
     # 防止重复清理的标志
     _cleanup_done = False
     

@@ -1,0 +1,158 @@
+"""Regression: page reentry and stale start requests must not replace a run."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from flask import Flask
+
+from app.api import simulation as api
+from app.config import Config
+from app.services import simulation_runner as runner
+from app.services.simulation_manager import SimulationManager, SimulationStatus
+from app.services.simulation_runner import RunnerStatus, SimulationRunner as R, SimulationRunState
+
+
+@pytest.fixture
+def prepared(tmp_path, monkeypatch):
+    for owner, key in ((Config, "OASIS_SIMULATION_DATA_DIR"), (R, "RUN_STATE_DIR"),
+                       (SimulationManager, "SIMULATION_DATA_DIR")):
+        monkeypatch.setattr(owner, key, str(tmp_path))
+    for name in ("_run_states", "_processes", "_monitor_threads", "_stdout_files",
+                 "_stderr_files", "_action_queues", "_graph_memory_enabled"):
+        monkeypatch.setattr(R, name, {})
+    manager = SimulationManager()
+    sim = manager.create_simulation("project", "graph")
+    sim.config_generated = True
+    sim.status = SimulationStatus.READY
+    manager._save_simulation_state(sim)
+    path = tmp_path / sim.simulation_id
+    for name, body in (("simulation_config.json", "{}"), ("reddit_profiles.json", "[]"),
+                       ("twitter_profiles.csv", "name")):
+        (path / name).write_text(body)
+    monkeypatch.setattr(api.ProjectManager, "get_project", lambda _: SimpleNamespace(graph_id="graph"))
+    popen = Mock(return_value=SimpleNamespace(pid=123, poll=lambda: None))
+    monkeypatch.setattr(runner.subprocess, "Popen", popen)
+    monkeypatch.setattr(R, "_monitor_simulation", Mock())
+    app = Flask(__name__)
+    app.register_blueprint(api.simulation_bp)
+
+    def start(**params):
+        return app.test_client().post("/start", json={"simulation_id": sim.simulation_id, **params})
+
+    yield path, start, popen
+    for file in R._stdout_files.values():
+        file.close()
+
+
+def save_run(path, status):
+    state = SimulationRunState(path.name, runner_status=status, started_at="first")
+    R._save_run_state(state)
+    R._sync_simulation_status(path.name, status)
+    R._run_states.clear()
+    for name in ("twitter_simulation.db", "reddit_simulation.db",
+                 "twitter/actions.jsonl", "reddit/actions.jsonl"):
+        file = path / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_text("previous")
+
+
+def snapshot(path):
+    return {p.relative_to(path): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("status", [RunnerStatus.RUNNING, RunnerStatus.COMPLETED,
+                                    RunnerStatus.FAILED, RunnerStatus.STOPPED])
+def test_reentry_preserves_previous_run(prepared, status):
+    path, start, popen = prepared
+    save_run(path, status)
+    before = snapshot(path)
+    for args in ({}, {"force": True}, {"force": True, "restart_started_at": "wrong"}):
+        assert start(**args).status_code == 409
+    assert snapshot(path) == before
+    popen.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["graph_changed", "reader", "interview", "ipc", "script_missing"])
+def test_confirmed_restart_rejected_before_cleanup(prepared, monkeypatch, reason):
+    path, start, popen = prepared
+    save_run(path, RunnerStatus.COMPLETED)
+    if reason == "graph_changed":
+        monkeypatch.setattr(api.ProjectManager, "get_project", lambda _: SimpleNamespace(graph_id="new"))
+    elif reason == "reader":
+        monkeypatch.setattr(api, "get_graph_readers", lambda _: ["report"])
+    elif reason == "script_missing":
+        monkeypatch.setattr(R, "SCRIPTS_DIR", str(path))
+    elif reason == "ipc":
+        monkeypatch.setattr(R, "check_env_alive", lambda _: True)
+    else:
+        R._processes[path.name] = object()
+    before = snapshot(path)
+    assert start(force=True, restart_started_at="first").status_code in (400, 409)
+    assert snapshot(path) == before
+    popen.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["run_state.json", "twitter_simulation.db", "reddit/actions.jsonl"])
+def test_orphan_files_block_even_single_platform_start(prepared, name):
+    path, start, popen = prepared
+    original = path / name
+    original.parent.mkdir(exist_ok=True)
+    original.write_text("incomplete")
+    assert start(platform="twitter").status_code == 400
+    assert original.read_text() == "incomplete"
+    popen.assert_not_called()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_start_claims_once_and_only_archives_confirmed_run(prepared, restart):
+    path, start, popen = prepared
+    args = {}
+    if restart:
+        save_run(path, RunnerStatus.COMPLETED)
+        args = {"force": True, "restart_started_at": "first"}
+    response = start(**args)
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["data"]["force_restarted"] is restart
+    assert start(**args).status_code == 409
+    assert popen.call_count == 1
+    archives = list(path.glob("previous-*"))
+    assert len(archives) == int(restart)
+    if restart:
+        assert (archives[0] / "twitter/actions.jsonl").read_text() == "previous"
+        assert (archives[0] / "reddit_simulation.db").read_text() == "previous"
+
+
+def test_concurrent_first_starts_have_one_owner(prepared, monkeypatch):
+    _, start, popen = prepared
+    gate = Barrier(2, timeout=5)
+    launch = R.start_simulation
+
+    def simultaneous(**params):
+        gate.wait()
+        return launch(**params)
+
+    monkeypatch.setattr(R, "start_simulation", simultaneous)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: start().status_code, range(2)))
+    assert sorted(responses) == [200, 400]
+    popen.assert_called_once()
+
+
+def test_archive_failure_rolls_back_before_start(prepared, monkeypatch):
+    path, start, popen = prepared
+    save_run(path, RunnerStatus.COMPLETED)
+    before = snapshot(path)
+    rename = Path.rename
+
+    def fail_one(file, target):
+        if file == path / "reddit/actions.jsonl":
+            raise OSError("archive error")
+        return rename(file, target)
+
+    monkeypatch.setattr(Path, "rename", fail_one)
+    assert start(force=True, restart_started_at="first").status_code == 500
+    assert snapshot(path) == before
+    popen.assert_not_called()
