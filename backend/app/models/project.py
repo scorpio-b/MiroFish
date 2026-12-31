@@ -12,6 +12,7 @@ from typing import Dict, Any, List, Optional
 from enum import Enum
 from dataclasses import dataclass, field, asdict
 from ..config import Config
+from ..utils.atomic_file import atomic_write
 
 
 class ProjectStatus(str, Enum):
@@ -53,11 +54,13 @@ class Project:
     
     # 错误信息
     error: Optional[str] = None
+    memory_backend: str = "zep"
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return {
             "project_id": self.project_id,
+            "memory_backend": self.memory_backend,
             "name": self.name,
             "status": self.status.value if isinstance(self.status, ProjectStatus) else self.status,
             "created_at": self.created_at,
@@ -85,6 +88,7 @@ class Project:
         
         return cls(
             project_id=data['project_id'],
+            memory_backend=data.get("memory_backend", "zep"),
             name=data.get('name', 'Unnamed Project'),
             status=status,
             created_at=data.get('created_at', ''),
@@ -155,6 +159,7 @@ class ProjectManager:
             project_id=project_id,
             name=name,
             status=ProjectStatus.CREATED,
+            memory_backend=Config.MEMORY_BACKEND,
             created_at=now,
             updated_at=now
         )
@@ -173,11 +178,15 @@ class ProjectManager:
     @classmethod
     def save_project(cls, project: Project) -> None:
         """保存项目元数据"""
+        existing = cls.get_project(project.project_id)
+        if project.memory_backend not in ("zep", "local") or (
+            existing and existing.memory_backend != project.memory_backend
+        ):
+            raise ValueError("不能更换已有项目的记忆后端")
         project.updated_at = datetime.now().isoformat()
         meta_path = cls._get_project_meta_path(project.project_id)
         
-        with open(meta_path, 'w', encoding='utf-8') as f:
-            json.dump(project.to_dict(), f, ensure_ascii=False, indent=2)
+        atomic_write(meta_path, json.dumps(project.to_dict(), ensure_ascii=False, indent=2))
     
     @classmethod
     def get_project(cls, project_id: str) -> Optional[Project]:

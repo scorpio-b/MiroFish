@@ -31,6 +31,18 @@ class Config:
     
     # Zep配置
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')
+    MEMORY_BACKEND = os.getenv("MEMORY_BACKEND", "zep").strip().lower()
+    MEMORY_PORT = os.getenv("MIROFISH_MEMORY_PORT", "")
+    MEMORY_TOKEN = os.getenv("MIROFISH_MEMORY_TOKEN", "")
+
+    @classmethod
+    def local_connection(cls):
+        token, port = cls.MEMORY_TOKEN, str(cls.MEMORY_PORT)
+        if not port.isdecimal() or len(port) > 5 or not 1 <= int(port) <= 65535:
+            raise ValueError("MIROFISH_MEMORY_PORT 无效")
+        if len(token) < 32 or not token.isascii() or not token.isprintable() or token.strip() != token:
+            raise ValueError("MIROFISH_MEMORY_TOKEN 未配置或无效")
+        return int(port), token
     
     # 文件上传配置
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50MB
@@ -66,7 +78,14 @@ class Config:
         errors: list[str] = []
         if not cls.LLM_API_KEY:
             errors.append("LLM_API_KEY 未配置")
-        if not cls.ZEP_API_KEY:
+        if cls.MEMORY_BACKEND == "local":
+            try:
+                cls.local_connection()
+            except ValueError as exc:
+                errors.append(str(exc))
+        elif cls.MEMORY_BACKEND != "zep":
+            errors.append("MEMORY_BACKEND 必须为 zep 或 local")
+        elif not cls.ZEP_API_KEY:
             errors.append("ZEP_API_KEY 未配置")
         if os.environ.get("ZEP_API_URL"):
             errors.append("ZEP_API_URL 不受支持；MiroFish 仅连接 Zep Cloud")
