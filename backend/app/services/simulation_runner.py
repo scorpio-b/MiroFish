@@ -432,9 +432,15 @@ class SimulationRunner:
                 RunnerStatus.STOPPING,
             }
             if (
-                existing and existing.runner_status in active_statuses
+                simulation_id in cls._processes
+                or (existing and existing.runner_status in active_statuses)
             ) or ZepGraphMemoryManager.get_updater(simulation_id) is not None:
                 raise ValueError(f"模拟已在运行或结束处理中: {simulation_id}")
+            if platform == "parallel" and any(
+                os.path.exists(os.path.join(sim_dir, p, "actions.jsonl"))
+                for p in ("twitter", "reddit")
+            ):
+                raise ValueError("已有推演日志，不能在原日志上追加新一轮推演")
             cls._save_run_state(state)
         
         # 如果启用图谱记忆更新，创建更新器
@@ -635,6 +641,8 @@ class SimulationRunner:
         twitter_position = 0
         reddit_position = 0
         
+        parallel = state.twitter_running and state.reddit_running
+        interview_only = False
         monitor_error: Exception | None = None
         exit_code: int | None = None
         try:
@@ -651,21 +659,32 @@ class SimulationRunner:
                         reddit_actions_log, reddit_position, state, "reddit"
                     )
                 
+                # The parallel script opens interview IPC after both producers return.
+                # Read the tail once more before trusting either completion marker.
+                if parallel and cls.check_env_alive(simulation_id):
+                    interview_only = True
+                    break
                 # 更新状态
                 cls._save_run_state(state)
                 time.sleep(2)
             
-            # 进程结束后，最后读取一次日志
+            # 进程退出或转入纯访谈时，最后读取一次日志
             if os.path.exists(twitter_actions_log):
-                cls._read_action_log(twitter_actions_log, twitter_position, state, "twitter")
+                cls._read_action_log(twitter_actions_log, twitter_position, state, "twitter", final=True)
             if os.path.exists(reddit_actions_log):
-                cls._read_action_log(reddit_actions_log, reddit_position, state, "reddit")
+                cls._read_action_log(reddit_actions_log, reddit_position, state, "reddit", final=True)
             
-            exit_code = process.returncode
+            exit_code = process.poll()
+            if parallel and exit_code in (None, 0) and not (
+                state.twitter_completed and state.reddit_completed
+            ):
+                raise RuntimeError("双平台推演缺少结束标记，无法确认活动完整")
             
         except Exception as e:
             logger.error(f"监控线程异常: {simulation_id}, error={str(e)}")
             monitor_error = e
+            if process.poll() is None:
+                cls._terminate_process(process, simulation_id)
         
         finally:
             # Manual stop and natural completion can observe the same process
@@ -690,7 +709,7 @@ class SimulationRunner:
                     if not manual_stop and monitor_error is not None:
                         desired_status = RunnerStatus.FAILED
                         error_message = str(monitor_error)
-                    elif not manual_stop and exit_code != 0:
+                    elif not manual_stop and exit_code not in (None, 0):
                         desired_status = RunnerStatus.FAILED
                         main_log_path = os.path.join(sim_dir, "simulation.log")
                         error_info = ""
@@ -729,6 +748,12 @@ class SimulationRunner:
                             desired_status = RunnerStatus.FAILED
                             error_message = f"Zep图谱写入未完整完成: {error}"
 
+                    if interview_only and desired_status == RunnerStatus.COMPLETED:
+                        late_exit = process.poll()
+                        if late_exit not in (None, 0):
+                            desired_status = RunnerStatus.FAILED
+                            error_message = f"写回期间访谈进程异常退出: {late_exit}"
+
                     state.runner_status = desired_status
                     state.error = error_message
                     state.completed_at = datetime.now().isoformat()
@@ -744,8 +769,10 @@ class SimulationRunner:
                         logger.error(f"模拟失败: {simulation_id}, error={state.error}")
                 cls._manual_stop_requests.discard(simulation_id)
             
+            # Outside the finalization lock: reports and interviews may now run.
+            if interview_only:
+                process.wait()
             # 清理进程资源
-            cls._processes.pop(simulation_id, None)
             cls._action_queues.pop(simulation_id, None)
             cls._monitor_threads.pop(simulation_id, None)
             
@@ -762,6 +789,7 @@ class SimulationRunner:
                 except Exception:
                     pass
                 cls._stderr_files.pop(simulation_id, None)
+            cls._processes.pop(simulation_id, None)
     
     @classmethod
     def _read_action_log(
@@ -769,7 +797,9 @@ class SimulationRunner:
         log_path: str, 
         position: int, 
         state: SimulationRunState,
-        platform: str
+        platform: str,
+        *,
+        final: bool = False,
     ) -> int:
         """
         读取动作日志文件
@@ -792,7 +822,13 @@ class SimulationRunner:
         try:
             with open(log_path, 'r', encoding='utf-8') as f:
                 f.seek(position)
-                for line in f:
+                while True:
+                    start = f.tell()
+                    line = f.readline()
+                    if not line:
+                        break
+                    if not final and not line.endswith("\n"):
+                        return start
                     line = line.strip()
                     if line:
                         try:
@@ -872,11 +908,11 @@ class SimulationRunner:
                                 graph_updater.add_activity_from_dict(action_data, platform)
                             
                         except json.JSONDecodeError:
-                            pass
+                            raise ValueError(f"{platform} 活动日志损坏，位置 {start}") from None
                 return f.tell()
         except Exception as e:
             logger.warning(f"读取动作日志失败: {log_path}, error={e}")
-            return position
+            raise
     
     @classmethod
     def _check_all_platforms_completed(cls, state: SimulationRunState) -> bool:
@@ -970,6 +1006,12 @@ class SimulationRunner:
                 raise ValueError(f"模拟不存在: {simulation_id}")
             if state.runner_status == RunnerStatus.STOPPED:
                 return state
+            if state.runner_status == RunnerStatus.COMPLETED:
+                process = cls._processes.get(simulation_id)
+                if process is not None:
+                    if process.poll() is None:
+                        cls._terminate_process(process, simulation_id)
+                    return state
 
             pending_updater = ZepGraphMemoryManager.get_updater(simulation_id)
             retrying_finalization = (
@@ -1385,6 +1427,9 @@ class SimulationRunner:
             清理结果信息
         """
         import shutil
+
+        if simulation_id in cls._processes:
+            return {"success": False, "pending": True, "errors": ["推演或访谈环境尚未关闭"]}
         
         sim_dir = os.path.join(cls.RUN_STATE_DIR, simulation_id)
         
@@ -1629,7 +1674,7 @@ class SimulationRunner:
         获取所有正在运行的模拟ID列表
         """
         running = []
-        for sim_id, process in cls._processes.items():
+        for sim_id, process in list(cls._processes.items()):
             if process.poll() is None:
                 running.append(sim_id)
         return running

@@ -1666,7 +1666,7 @@ def start_simulation():
                                 "Failed to clean previous simulation logs: "
                                 f"{cleanup_result.get('errors')}"
                             ),
-                        }), 500
+                        }), 409 if cleanup_result.get("pending") else 500
                     force_restarted = True
 
                 # 进程不存在或已结束，重置状态为 ready

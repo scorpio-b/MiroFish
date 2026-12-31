@@ -59,6 +59,7 @@ def _active_graph_consumers(graph_id: str) -> list[str]:
             active.add(simulation_id)
         finally:
             finalization_lock.release()
+    running = set(SimulationRunner.get_running_simulations())
     active_runner_statuses = {
         RunnerStatus.STARTING,
         RunnerStatus.RUNNING,
@@ -69,7 +70,9 @@ def _active_graph_consumers(graph_id: str) -> list[str]:
         if simulation.graph_id != graph_id:
             continue
         run_state = SimulationRunner.get_run_state(simulation.simulation_id)
-        if run_state and run_state.runner_status in active_runner_statuses:
+        if simulation.simulation_id in running or (
+            run_state and run_state.runner_status in active_runner_statuses
+        ):
             active.add(simulation.simulation_id)
     return sorted(active)
 
