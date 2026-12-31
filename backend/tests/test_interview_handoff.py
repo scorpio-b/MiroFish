@@ -15,6 +15,7 @@ from app.services.simulation_runner import (
     "fault, expected",
     [(None, RunnerStatus.COMPLETED), ("missing_end", RunnerStatus.FAILED),
      ("bad_tail", RunnerStatus.FAILED), ("drain", RunnerStatus.FAILED),
+     ("bad_tail_and_drain", RunnerStatus.FAILED),
      ("exit", RunnerStatus.FAILED), ("manual", RunnerStatus.STOPPED)],
 )
 def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
@@ -45,13 +46,13 @@ def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
             stream.write('id":2}\n')
             if fault != "missing_end":
                 stream.write(end)
-            if fault == "bad_tail":
+            if fault in ("bad_tail", "bad_tail_and_drain"):
                 stream.write('{"agent_')
         return True
 
     def drain(_):
         drained.append(state.runner_status)
-        if fault == "drain":
+        if fault in ("drain", "bad_tail_and_drain"):
             raise RuntimeError("receipt missing")
         if fault == "exit":
             process.returncode = 1
@@ -75,7 +76,46 @@ def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
     assert received == [("twitter", 1), ("reddit", 1), ("reddit", 2)]
     assert waited == [expected]
     assert Runner.get_run_state(sid).runner_status == expected
+    if fault == "bad_tail_and_drain":
+        assert "活动日志损坏" in state.error
+        assert "receipt missing" not in state.error
     assert sid not in Runner._processes
+
+
+def test_cleanup_keeps_first_local_failure_on_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(SimulationManager, "SIMULATION_DATA_DIR", str(tmp_path))
+    sid = SimulationManager().create_simulation("p", "graph").simulation_id
+    for attr, value in {
+        "RUN_STATE_DIR": str(tmp_path), "_run_states": {}, "_processes": {},
+        "_monitor_threads": {}, "_graph_memory_enabled": {sid: True},
+        "_manual_stop_requests": set(),
+    }.items():
+        monkeypatch.setattr(Runner, attr, value)
+    primary = "本地活动写回超时（未取得新进展），仍有 1 批待核验"
+    Runner._save_run_state(SimulationRunState(sid, runner_status=RunnerStatus.FAILED, error=primary))
+    Runner._sync_simulation_status(sid, RunnerStatus.FAILED, primary)
+    monkeypatch.setattr(ZepGraphMemoryManager, "get_updater", lambda _: object())
+
+    def drain(_):
+        assert SimulationManager().get_simulation(sid).error == primary
+        if disconnected:
+            raise ConnectionRefusedError("Connection refused")
+        return {"enabled": True, "count": 3}
+
+    monkeypatch.setattr(ZepGraphMemoryManager, "stop_updater", drain)
+    for disconnected in (True, False):
+        with pytest.raises(RuntimeError) as exc:
+            Runner.stop_simulation(sid)
+        assert str(exc.value) == primary
+        if disconnected:
+            assert isinstance(exc.value.__cause__, ConnectionRefusedError)
+        Runner._run_states.clear()
+        run = Runner.get_run_state(sid)
+        meta = SimulationManager().get_simulation(sid)
+        assert run.error == meta.error == primary
+        assert run.runner_status == RunnerStatus.FAILED
+        assert meta.status.value == "failed"
+        assert not run.memory_run
 
 
 @pytest.mark.parametrize("platform", ["twitter", "reddit"])

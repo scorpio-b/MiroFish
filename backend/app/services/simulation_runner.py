@@ -736,10 +736,12 @@ class SimulationRunner:
                         # and report API must not observe COMPLETED until every
                         # accepted episode is processed by Zep Cloud.
                         state.runner_status = RunnerStatus.STOPPING
+                        state.error = error_message
                         cls._save_run_state(state)
                         cls._sync_simulation_status(
                             simulation_id,
                             RunnerStatus.STOPPING,
+                            error_message,
                         )
                         try:
                             receipt = ZepGraphMemoryManager.stop_updater(simulation_id)
@@ -754,7 +756,7 @@ class SimulationRunner:
                         except Exception as error:
                             logger.error(f"停止图谱记忆更新器失败: {error}")
                             desired_status = RunnerStatus.FAILED
-                            error_message = f"Zep图谱写入未完整完成: {error}"
+                            error_message = error_message or f"图谱写入未完整完成: {error}"
 
                     if interview_only and desired_status == RunnerStatus.COMPLETED:
                         late_exit = process.poll()
@@ -1051,7 +1053,7 @@ class SimulationRunner:
             state.runner_status = RunnerStatus.STOPPING
             cls._manual_stop_requests.add(simulation_id)
             cls._save_run_state(state)
-            cls._sync_simulation_status(simulation_id, RunnerStatus.STOPPING)
+            cls._sync_simulation_status(simulation_id, RunnerStatus.STOPPING, state.error)
 
             # 终止进程
             process = cls._processes.get(simulation_id)
@@ -1099,16 +1101,18 @@ class SimulationRunner:
             # the same barrier synchronously in this request.
             with cls._finalization_lock(simulation_id):
                 state = cls.get_run_state(simulation_id) or state
+                receipt = None
                 if cls._graph_memory_enabled.get(simulation_id, False):
                     try:
-                        ZepGraphMemoryManager.stop_updater(simulation_id)
+                        receipt = ZepGraphMemoryManager.stop_updater(simulation_id)
                         cls._graph_memory_enabled.pop(simulation_id, None)
                     except Exception as error:
+                        logger.error("停止图谱记忆更新器失败: simulation_id=%s, error=%s", simulation_id, error)
                         state.runner_status = RunnerStatus.FAILED
                         state.twitter_running = False
                         state.reddit_running = False
                         state.completed_at = datetime.now().isoformat()
-                        state.error = f"Zep图谱写入未完整完成: {error}"
+                        state.error = state.error or f"图谱写入未完整完成: {error}"
                         cls._save_run_state(state)
                         cls._sync_simulation_status(
                             simulation_id,
@@ -1116,15 +1120,20 @@ class SimulationRunner:
                             state.error,
                         )
                         raise RuntimeError(state.error) from error
-                state.runner_status = RunnerStatus.STOPPED
+                # 本地清理拿到的回执不能代替监控线程对日志尾部的签收。
+                if receipt is not None and state.error:
+                    state.runner_status = RunnerStatus.FAILED
+                else:
+                    state.runner_status = RunnerStatus.STOPPED
+                    state.error = None
                 state.twitter_running = False
                 state.reddit_running = False
                 state.completed_at = datetime.now().isoformat()
-                state.error = None
                 cls._save_run_state(state)
                 cls._sync_simulation_status(
                     simulation_id,
-                    RunnerStatus.STOPPED,
+                    state.runner_status,
+                    state.error,
                 )
                 cls._manual_stop_requests.discard(simulation_id)
 
