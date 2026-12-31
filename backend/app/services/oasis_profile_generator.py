@@ -17,6 +17,7 @@ from datetime import datetime
 
 from openai import OpenAI
 from ..config import Config
+from ..utils.memory_backend import local_for_graph
 from ..utils.logger import get_logger
 from ..utils.locale import get_language_instruction, get_locale, set_locale, t
 from ..utils.openai_chat_compat import create_chat_completion, extract_chat_completion_text
@@ -262,10 +263,10 @@ class OasisProfileGenerator:
         
         # Zep客户端用于检索丰富上下文
         self.zep_api_key = zep_api_key or Config.ZEP_API_KEY
-        self.zep_client = None
+        self.zep_client = local_for_graph(graph_id)
         self.graph_id = graph_id
         
-        if self.zep_api_key:
+        if self.zep_client is None and self.zep_api_key:
             try:
                 self.zep_client = get_zep_client(self.zep_api_key)
             except Exception as e:

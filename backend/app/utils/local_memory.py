@@ -1,5 +1,6 @@
 """Internal local-memory transport. Never take an endpoint or token from a browser."""
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 
@@ -71,6 +72,29 @@ class LocalGraphs:
         self.request = request
         self.node = LocalPages(request, "nodes")
         self.edge = LocalPages(request, "edges")
+        self._scope = None
+        self._offsets = {"twitter": 0, "reddit": 0}
+
+    def add(self, *, graph_id, data, created_at, metadata, type, source_description):
+        """One official simulation updater owns one local run, including both platforms."""
+        simulation = metadata["simulation_id"]
+        if self._scope is None:
+            self._scope = dict(graph_id=graph_id, simulation_id=simulation, run_id=uuid4().hex)
+        if graph_id != self._scope["graph_id"] or simulation != self._scope["simulation_id"]:
+            raise ValueError("Local activity owner changed")
+        platform = metadata["platform"]
+        first = self._offsets[platform]
+        # Reserve before sending: an ambiguous response must never reuse this offset.
+        self._offsets[platform] += metadata["activity_count"]
+        payload = dict(text=data, instant=created_at, metadata=dict(metadata, first=first))
+        row = self.request("activity/submit", **self._scope, payload=payload)
+        return SimpleNamespace(uuid_=row["item_id"])
+
+    def verified_activities(self):
+        rows = self.request("activity/list", **self._scope)
+        if any(row["status"] == "review" for row in rows):
+            raise RuntimeError("本地活动写回待核验，未自动重发")
+        return {row["item_id"] for row in rows if row["status"] == "verified" and row["episode"]}
 
     def get_node(self, graph_id, uuid):
         node = self.request("read/node", graph_id=graph_id, uuid=uuid)

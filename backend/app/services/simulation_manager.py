@@ -13,6 +13,7 @@ from datetime import datetime
 from enum import Enum
 
 from ..config import Config
+from ..utils.memory_backend import local_for_graph
 from ..utils.logger import get_logger
 from .zep_entity_reader import ZepEntityReader, FilteredEntities
 from .oasis_profile_generator import OasisProfileGenerator, OasisAgentProfile
@@ -291,7 +292,8 @@ class SimulationManager:
             if progress_callback:
                 progress_callback("reading", 0, t('progress.connectingZepGraph'))
             
-            reader = ZepEntityReader()
+            reader = (ZepEntityReader(graph_id=state.graph_id)
+                      if local_for_graph(state.graph_id) else ZepEntityReader())
             
             if progress_callback:
                 progress_callback("reading", 30, t('progress.readingNodeData'))

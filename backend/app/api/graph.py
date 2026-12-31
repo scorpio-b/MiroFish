@@ -13,6 +13,7 @@ from zep_cloud import NotFoundError
 
 from . import graph_bp
 from ..config import Config
+from ..utils.memory_backend import local_for_graph, local_for_project
 from ..services.ontology_generator import OntologyGenerator
 from ..services.graph_builder import BatchSubmission, GraphBuilderService
 from ..services.text_processor import TextProcessor
@@ -73,6 +74,12 @@ def _active_graph_consumers(graph_id: str) -> list[str]:
     return sorted(active)
 
 
+def _builder(local):
+    if local is not None:
+        return GraphBuilderService(local_client=local)
+    return GraphBuilderService(api_key=Config.ZEP_API_KEY)
+
+
 def _delete_cloud_graph_if_present(graph_id: str | None) -> None:
     """Delete a referenced Cloud graph without retrying the mutation."""
 
@@ -89,7 +96,7 @@ def _delete_cloud_graph_if_present(graph_id: str | None) -> None:
                 f"{', '.join(active_simulations)}"
             )
         try:
-            GraphBuilderService(api_key=Config.ZEP_API_KEY).delete_graph(graph_id)
+            _builder(local_for_graph(graph_id)).delete_graph(graph_id)
         except NotFoundError:
             logger.info("Zep Cloud graph already absent: %s", graph_id)
 
@@ -482,16 +489,6 @@ def _build_graph_impl():
     try:
         logger.info("=== 开始构建图谱 ===")
         
-        # 检查配置
-        errors = []
-        if not Config.ZEP_API_KEY:
-            errors.append(t('api.zepApiKeyMissing'))
-        if errors:
-            logger.error(f"配置错误: {errors}")
-            return jsonify({
-                "success": False,
-                "error": t('api.configError', details="; ".join(errors))
-            }), 500
         
         # 解析请求
         data = request.get_json() or {}
@@ -511,6 +508,12 @@ def _build_graph_impl():
                 "success": False,
                 "error": t('api.projectNotFound', id=project_id)
             }), 404
+
+        if not Config.ZEP_API_KEY and local_for_project(project) is None:
+            return jsonify({
+                "success": False,
+                "error": t('api.configError', details=t('api.zepApiKeyMissing'))
+            }), 500
 
         # 检查项目状态
         force = data.get('force', False)  # 强制重新构建
@@ -546,7 +549,7 @@ def _build_graph_impl():
                 and project.zep_batch_id
                 and project.zep_batch_operation_id
             ):
-                builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+                builder = _builder(local_for_project(project))
                 batch_summary = builder.get_batch_summary(project.zep_batch_id)
                 if getattr(batch_summary, "status", None) in {
                     "queued",
@@ -660,7 +663,7 @@ def _build_graph_impl():
                 )
                 
                 # 创建图谱构建服务
-                builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+                builder = _builder(local_for_project(project))
                 
                 # 分块
                 task_manager.update_task(
@@ -882,13 +885,13 @@ def get_graph_data(graph_id: str):
     获取图谱数据（节点和边）
     """
     try:
-        if not Config.ZEP_API_KEY:
+        if not Config.ZEP_API_KEY and not local_for_graph(graph_id):
             return jsonify({
                 "success": False,
                 "error": t('api.zepApiKeyMissing')
             }), 500
         
-        builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+        builder = _builder(local_for_graph(graph_id))
         graph_data = builder.get_graph_data(graph_id)
         
         return jsonify({
@@ -910,7 +913,7 @@ def delete_graph(graph_id: str):
     删除Zep图谱
     """
     try:
-        if not Config.ZEP_API_KEY:
+        if not Config.ZEP_API_KEY and not local_for_graph(graph_id):
             return jsonify({
                 "success": False,
                 "error": t('api.zepApiKeyMissing')

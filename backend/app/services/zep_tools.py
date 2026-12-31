@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from zep_cloud import NotFoundError
 
 from ..config import Config
+from ..utils.memory_backend import local_for_graph
+from ..utils.local_memory import LocalMemoryClient
 from ..utils.logger import get_logger
 from ..utils.llm_client import LLMClient
 from ..utils.locale import get_locale, t
@@ -427,12 +429,14 @@ class ZepToolsService:
     MAX_RETRIES = 3
     RETRY_DELAY = 2.0
     
-    def __init__(self, api_key: Optional[str] = None, llm_client: Optional[LLMClient] = None):
+    def __init__(self, api_key: Optional[str] = None, llm_client: Optional[LLMClient] = None, *, graph_id=None):
+        self.graph_id = graph_id
+        local = local_for_graph(graph_id)
         self.api_key = api_key or Config.ZEP_API_KEY
-        if not self.api_key:
+        if not self.api_key and local is None:
             raise ValueError("ZEP_API_KEY 未配置")
         
-        self.client = get_zep_client(self.api_key)
+        self.client = local or get_zep_client(self.api_key)
         # LLM客户端用于InsightForge生成子问题
         self._llm_client = llm_client
         logger.info(t("console.zepToolsInitialized"))
@@ -723,7 +727,9 @@ class ZepToolsService:
         
         try:
             node = self._call_with_retry(
-                func=lambda: self.client.graph.node.get(uuid_=node_uuid),
+                func=lambda: (self.client.graph.get_node(self.graph_id, node_uuid)
+                              if isinstance(self.client, LocalMemoryClient)
+                              else self.client.graph.node.get(uuid_=node_uuid)),
                 operation_name=t("console.fetchNodeDetailOp", uuid=node_uuid[:8])
             )
             

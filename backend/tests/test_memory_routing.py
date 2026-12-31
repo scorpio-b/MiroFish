@@ -64,3 +64,111 @@ def test_no_cloud_fallback(local, monkeypatch):
 def test_local_config(local, monkeypatch, field, bad):
     monkeypatch.setattr(Config, field, bad)
     assert Config.validate()
+
+
+def test_official_builder_uses_local_batch_and_checks_items(local, monkeypatch):
+    from app.api.graph import _builder
+    from app.utils.local_memory import LocalMemoryClient
+    from memory_local.batches import items_for
+
+    sent = []
+    graph = local.graph_id
+    batch = {"batch_id": "batch", "progress": {}, "registered": "2026-01-01T00:00:00Z"}
+
+    def request(self, route, **kw):
+        assert self.project_id == local.project_id
+        sent.append(route)
+        if route == "graph/ontology":
+            assert kw == dict(graph_id=graph, ontology={"entity_types": []})
+            return {}
+        if route == "batch/create":
+            meta = kw["metadata"]
+            batch.update(meta, operation_id=meta["mirofish_operation_id"])
+            return batch
+        assert kw["batch_id"] == "batch"
+        if route == "batch/add":
+            return items_for(batch, kw["items"])
+        if route == "batch/process":
+            return dict(batch, status="queued")
+        if route == "batch/get":
+            return dict(batch, status="succeeded")
+        if route == "batch/list_items":
+            return dict(items=[dict(status="succeeded", episode_uuid="episode", sequence_index=0)],
+                        next_cursor=None)
+        pytest.fail(route)
+
+    monkeypatch.setattr(LocalMemoryClient, "_request", request)
+    builder = _builder(local_for_graph(graph))
+    builder.set_ontology(graph, {"entity_types": []})
+    submission = builder.add_text_batches(graph, ["交接"])
+    assert builder._wait_for_batch(submission) == ["episode"]
+    assert sent == ["graph/ontology", "batch/create", "batch/add", "batch/process",
+                    "batch/get", "batch/list_items"]
+
+
+def test_official_readers_share_local_graph(local, monkeypatch):
+    from app.services.zep_entity_reader import ZepEntityReader
+    from app.services.zep_tools import ZepToolsService
+    from app.utils.local_memory import LocalMemoryClient
+
+    node = dict(uuid="n", name="甲", summary="交班", attributes={}, labels=["Entity", "Person"])
+
+    def request(self, route, **kw):
+        assert self.project_id == local.project_id and kw["graph_id"] == local.graph_id
+        if route == "read/search":
+            assert kw["reranker"] == "cross_encoder"
+            return {"edges": [{"uuid": "e", "fact": "已交班"}]}
+        if route == "read/node":
+            assert kw["uuid"] == "n"
+            return node
+        assert route in ("read/nodes", "read/edges")
+        return dict(data=[node] if route == "read/nodes" else [], next_cursor=None)
+
+    monkeypatch.setattr(LocalMemoryClient, "_request", request)
+    reader = ZepEntityReader(graph_id=local.graph_id)
+    assert reader.get_entity_with_context(local.graph_id, "n").name == "甲"
+    tools = ZepToolsService(graph_id=local.graph_id)
+    assert tools.search_graph(local.graph_id, "交班").facts == ["已交班"]
+    assert tools.get_node_detail("n").name == "甲"
+
+
+@pytest.mark.parametrize("failure", ["none", "review", "lost"])
+def test_official_writeback_checks_receipts(local, monkeypatch, failure):
+    from app.services.zep_graph_memory_updater import AgentActivity, ZepGraphMemoryUpdater
+    from app.utils.local_memory import LocalMemoryClient
+    from memory_local.activities import activity_item
+
+    writes, polls = [], []
+
+    def request(self, route, **kw):
+        assert kw["graph_id"] == local.graph_id and kw["simulation_id"] == "sim"
+        if route == "activity/submit":
+            row = activity_item(self.project_id, kw, kw.pop("payload"))
+            writes.append(row)
+            if failure == "lost":
+                raise httpx.ReadTimeout("response missing")
+            return {"item_id": row["item_id"]}
+        assert route == "activity/list"
+        polls.append(kw)
+        state = "review" if failure == "review" else "verified" if len(polls) > 1 else "queued"
+        return [dict(item_id=w["item_id"], status=state, episode="episode") for w in writes]
+
+    monkeypatch.setattr(LocalMemoryClient, "_request", request)
+    updater = ZepGraphMemoryUpdater(local.graph_id, simulation_id="sim")
+    updater.SEND_INTERVAL = 0
+    for platform in ("twitter", "reddit", "twitter"):
+        action = AgentActivity(platform=platform, agent_id=1, agent_name="甲",
+                               action_type="CREATE_POST", action_args={"content": "交班"},
+                               round_num=1, timestamp="2026-07-22T12:00:00+08:00")
+        updater._send_batch_activities([action], platform)
+    assert [w["first"] for w in writes] == [0, 0, 1]
+    assert len({w["run_id"] for w in writes}) == 1
+    if failure == "lost":
+        assert updater.get_stats()["failed_count"] == 3
+    elif failure == "review":
+        with pytest.raises(RuntimeError, match="待核验"):
+            updater._wait_for_pending_episodes()
+    else:
+        updater._wait_for_pending_episodes()
+        assert len(polls) == 2 and updater.get_stats()["pending_episode_count"] == 0
+    assert len(writes) == 3

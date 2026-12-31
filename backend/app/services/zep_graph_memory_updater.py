@@ -11,6 +11,8 @@ from datetime import datetime
 from queue import Queue, Empty
 
 from ..config import Config
+from ..utils.memory_backend import local_for_graph
+from ..utils.local_memory import LocalMemoryClient
 from ..utils.logger import get_logger
 from ..utils.locale import get_locale, set_locale
 from ..utils.zep import (
@@ -257,10 +259,11 @@ class ZepGraphMemoryUpdater:
         self.simulation_id = simulation_id or "unknown"
         self.api_key = api_key or Config.ZEP_API_KEY
         
-        if not self.api_key:
+        local = local_for_graph(graph_id)
+        if not self.api_key and local is None:
             raise ValueError("ZEP_API_KEY未配置")
         
-        self.client = get_zep_client(self.api_key)
+        self.client = local or get_zep_client(self.api_key)
         
         # 活动队列
         self._activity_queue: Queue = Queue()
@@ -609,6 +612,11 @@ class ZepGraphMemoryUpdater:
                     f"Zep simulation ingestion timed out with {len(pending)} "
                     "episode(s) pending"
                 )
+            if isinstance(self.client, LocalMemoryClient):
+                pending.difference_update(self.client.graph.verified_activities())
+                if pending:
+                    time.sleep(3)
+                continue
             for episode_uuid in list(pending):
                 episode = call_zep_read_with_retry(
                     lambda: self.client.graph.episode.get(uuid_=episode_uuid),
