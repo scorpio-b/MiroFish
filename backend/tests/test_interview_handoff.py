@@ -82,6 +82,51 @@ def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
     assert sid not in Runner._processes
 
 
+@pytest.mark.parametrize("local", [True, False])
+def test_failed_drain_while_monitor_only_waits_for_interview(tmp_path, monkeypatch, local):
+    sid = "sim_waiting"
+    state = SimulationRunState(sid, runner_status=RunnerStatus.RUNNING,
+                               twitter_running=True, reddit_running=True)
+    for platform in ("twitter", "reddit"):
+        path = tmp_path / sid / platform / "actions.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text('{"event_type":"simulation_end"}\n')
+
+    attempts = []
+
+    def drain():
+        attempts.append(state.runner_status)
+        if len(attempts) == 1:
+            raise TimeoutError("missing receipt")
+        return {"enabled": True, "count": 0} if local else None
+
+    def wait():
+        # The monitor published FAILED before entering process.wait().
+        assert state.runner_status == RunnerStatus.FAILED
+        if local:
+            with pytest.raises(RuntimeError, match="missing receipt"):
+                Runner.stop_simulation(sid)
+            assert state.runner_status == RunnerStatus.FAILED and not state.memory_run
+        else:
+            assert Runner.stop_simulation(sid).runner_status == RunnerStatus.STOPPED
+        assert sid not in Runner._manual_stop_requests
+        assert ZepGraphMemoryManager.get_updater(sid) is None
+
+    process = SimpleNamespace(poll=lambda: None, wait=wait)
+    monitor = SimpleNamespace(is_alive=lambda: True, join=lambda **kw: pytest.fail("no drain owner"))
+    for attr, value in {
+        "RUN_STATE_DIR": str(tmp_path), "_run_states": {sid: state},
+        "_processes": {sid: process}, "_monitor_threads": {sid: monitor},
+        "_manual_stop_requests": set(), "_graph_memory_enabled": {sid: True},
+        "_sync_simulation_status": lambda *_: None, "_terminate_process": lambda *_: None,
+        "check_env_alive": lambda _: True,
+    }.items():
+        monkeypatch.setattr(Runner, attr, value)
+    monkeypatch.setattr(ZepGraphMemoryManager, "_updaters", {sid: SimpleNamespace(stop=drain)})
+    Runner._monitor_simulation(sid)
+    assert attempts == [RunnerStatus.STOPPING, RunnerStatus.STOPPING]
+
+
 def test_cleanup_keeps_first_local_failure_on_disk(tmp_path, monkeypatch):
     monkeypatch.setattr(SimulationManager, "SIMULATION_DATA_DIR", str(tmp_path))
     sid = SimulationManager().create_simulation("p", "graph").simulation_id

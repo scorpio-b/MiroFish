@@ -1058,11 +1058,11 @@ class SimulationRunner:
                     except Exception:
                         process.kill()
 
-            # 有监控时，尾部日志和写回始终归它处理。无监控的恢复路径在
-            # 同一把锁下完成，避免两个停止请求之间出现二次收尾的窗口。
+            # 已发布 FAILED 的监控即使还在等待访谈退出，也不会再次收尾。
+            # 其余活跃监控仍独占日志尾部和写回，避免两个停止请求重复处理。
             monitor = cls._monitor_threads.get(simulation_id)
-            monitored = (monitor is not None and monitor is not threading.current_thread()
-                         and monitor.is_alive())
+            monitored = (not was_failed and monitor is not None
+                         and monitor is not threading.current_thread() and monitor.is_alive())
             if not monitored:
                 cloud_recovered = False
                 if cls._graph_memory_enabled.get(simulation_id, False):
