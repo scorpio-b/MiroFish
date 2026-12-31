@@ -3,6 +3,7 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from .ingest import GraphitiWriter
 from .reader import GraphReader
 from .service import serve
 
+logger = logging.getLogger(__name__)
 MEMORY_TIMEOUT = 90
 
 
@@ -35,6 +37,17 @@ def memory_model_client(*, api_key: str, base_url: str) -> AsyncOpenAI:
     )
 
 
+def _expanded_limit(limit, usage):
+    inputs = getattr(usage, "prompt_tokens", None)
+    used = getattr(usage, "completion_tokens", None)
+    total = getattr(usage, "total_tokens", None)
+    if (not all(type(n) is int and n > 0 for n in (limit, inputs, used, total))
+            or used != limit or inputs + used != total):
+        return None
+    # Match develop: grow by 25-100% according to the input size.
+    return limit + min(limit, max(1, limit // 4, inputs // 2))
+
+
 class GraphJSONClient(OpenAIGenericClient):
     """Adapt a schema-shaped result only when it is an unambiguous, valid instance."""
 
@@ -42,14 +55,28 @@ class GraphJSONClient(OpenAIGenericClient):
         """Do not replay an ambiguous failure through the SDK's retry loop."""
         prompt = [{"role": m.role, "content": self._clean_input(m.content)}
                   for m in messages if m.role in ("system", "user")]
-        result = await self.client.chat.completions.create(
-            model=model or self.model, messages=prompt, temperature=self.temperature,
-            response_format=self._build_response_format(response_model), max_tokens=max_tokens)
-        choice = result.choices[0]
-        if (choice.finish_reason != "stop" or getattr(choice.message, "refusal", None)
-                or not choice.message.content):
-            raise ValueError("Incomplete graph response")
-        return json.loads(self._strip_code_fences(choice.message.content))
+        limit = max_tokens
+        for attempt in (1, 2):
+            result = await self.client.chat.completions.create(
+                model=model or self.model, messages=prompt, temperature=self.temperature,
+                response_format=self._build_response_format(response_model), max_tokens=limit)
+            choice = result.choices[0]
+            if getattr(choice.message, "refusal", None):
+                raise ValueError("Graph response refused")
+            if choice.finish_reason == "stop" and choice.message.content:
+                return json.loads(self._strip_code_fences(choice.message.content))
+            if choice.finish_reason != "length":
+                raise ValueError("Incomplete graph response")
+
+            # A length receipt, not a parse error, can justify one larger request.
+            usage = getattr(result, "usage", None)
+            target = _expanded_limit(limit, usage) if attempt == 1 else None
+            logger.warning("graph_truncated schema=%s attempt=%s limit=%s used=%s next_limit=%s",
+                           getattr(response_model, "__name__", "unknown"), attempt, limit,
+                           getattr(usage, "completion_tokens", None), target)
+            if target is None:
+                raise ValueError("Graph response truncated")
+            limit = target
 
     async def generate_response(self, messages, response_model=None, *args, **kwargs):
         data = await super().generate_response(messages, response_model, *args, **kwargs)
