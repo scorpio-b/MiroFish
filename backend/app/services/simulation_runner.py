@@ -12,6 +12,7 @@ import threading
 import subprocess
 import signal
 import atexit
+from contextlib import contextmanager
 from typing import Dict, Any, List, Optional, Union
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -987,9 +988,20 @@ class SimulationRunner:
                 process.wait(timeout=5)
     
     @classmethod
-    def stop_simulation(cls, simulation_id: str) -> SimulationRunState:
-        """停止模拟"""
-        with cls._finalization_lock(simulation_id):
+    @contextmanager
+    def _stop_guard(cls, simulation_id: str, shutdown: bool):
+        lock = cls._finalization_lock(simulation_id)
+        if not lock.acquire(blocking=shutdown):
+            raise SimulationStopPending("模拟正在收尾，请稍后查询状态")
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @classmethod
+    def stop_simulation(cls, simulation_id: str, *, shutdown: bool = False) -> SimulationRunState:
+        """网页不等待其他收尾者释放锁；服务关停仍需等待写回。"""
+        with cls._stop_guard(simulation_id, shutdown):
             state = cls.get_run_state(simulation_id)
             if not state:
                 raise ValueError(f"模拟不存在: {simulation_id}")
@@ -1003,6 +1015,8 @@ class SimulationRunner:
                     return state
 
             pending_updater = ZepGraphMemoryManager.get_updater(simulation_id)
+            if not shutdown and simulation_id in cls._manual_stop_requests:
+                raise SimulationStopPending("模拟仍在停止中，请稍后查询状态")
             was_failed = state.runner_status == RunnerStatus.FAILED
             retrying_finalization = (
                 pending_updater is not None
@@ -1044,37 +1058,12 @@ class SimulationRunner:
                     except Exception:
                         process.kill()
 
-        # Let the monitor consume the final action-log tail and own the single
-        # updater drain. It will publish STOPPED (rather than COMPLETED) because
-        # the manual-stop marker is set above.
-        monitor = cls._monitor_threads.get(simulation_id)
-        if (
-            not retrying_finalization
-            and
-            monitor is not None
-            and monitor is not threading.current_thread()
-            and monitor.is_alive()
-        ):
-            wait_timeout = max(
-                30.0,
-                ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
-                + ZEP_HTTP_REQUEST_TIMEOUT_SECONDS
-                + 5,
-            )
-            monitor.join(timeout=wait_timeout)
-            if monitor.is_alive():
-                # The monitor still owns finalization and may be inside one
-                # bounded HTTP request. Do not block on or overwrite its lock;
-                # leave the observable state as STOPPING and let polling expose
-                # the eventual STOPPED/FAILED result.
-                raise SimulationStopPending(
-                    f"模拟仍在停止中，图谱写入未在 {wait_timeout:.0f}s 内完成"
-                )
-        else:
-            # Restart recovery or tests may have no monitor thread. Complete
-            # the same barrier synchronously in this request.
-            with cls._finalization_lock(simulation_id):
-                state = cls.get_run_state(simulation_id) or state
+            # 有监控时，尾部日志和写回始终归它处理。无监控的恢复路径在
+            # 同一把锁下完成，避免两个停止请求之间出现二次收尾的窗口。
+            monitor = cls._monitor_threads.get(simulation_id)
+            monitored = (monitor is not None and monitor is not threading.current_thread()
+                         and monitor.is_alive())
+            if not monitored:
                 cloud_recovered = False
                 if cls._graph_memory_enabled.get(simulation_id, False):
                     try:
@@ -1114,6 +1103,14 @@ class SimulationRunner:
                 )
                 cls._manual_stop_requests.discard(simulation_id)
 
+        if monitored:
+            # 先释放锁再等监控，网页超时只返回 pending，不缩短实际写回期限。
+            wait_timeout = max(
+                30.0, ZEP_INGESTION_WAIT_TIMEOUT_SECONDS + ZEP_HTTP_REQUEST_TIMEOUT_SECONDS + 5,
+            ) if shutdown else 2.0
+            monitor.join(timeout=wait_timeout)
+            if monitor.is_alive():
+                raise SimulationStopPending("模拟仍在停止中，请稍后查询状态")
         state = cls.get_run_state(simulation_id) or state
         if state.runner_status == RunnerStatus.FAILED:
             raise RuntimeError(state.error or "模拟停止失败")
@@ -1507,7 +1504,7 @@ class SimulationRunner:
                     }
                 )
                 if needs_finalization:
-                    cls.stop_simulation(simulation_id)
+                    cls.stop_simulation(simulation_id, shutdown=True)
 
                 # A recovery path without a monitor does not run the monitor's
                 # resource cleanup block. Release only successfully stopped

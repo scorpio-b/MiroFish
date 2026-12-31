@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 import json
+import threading
 
 import pytest
 from flask import Flask
@@ -79,6 +80,36 @@ def test_platform_completion_does_not_publish_terminal_success_before_barrier(
     assert state.runner_status == RunnerStatus.RUNNING
 
 
+def test_busy_drain_returns_pending_without_changing_owner(monkeypatch):
+    sid = "sim-drain-busy"
+    state = SimulationRunState(sid, runner_status=RunnerStatus.STOPPING, error="first")
+    lock = threading.Lock()
+    monkeypatch.setitem(SimulationRunner._finalization_locks, sid, lock)
+    monkeypatch.setitem(SimulationRunner._run_states, sid, state)
+    monkeypatch.setattr(runner_module.ZepGraphMemoryManager, "stop_updater",
+                        lambda _: pytest.fail("second drain"))
+    done = threading.Event()
+    results = []
+    app = Flask(__name__)
+
+    def stop():
+        with app.test_request_context("/stop", method="POST", json={"simulation_id": sid}):
+            response, status = simulation_api.stop_simulation()
+            results.append((status, response.get_json()["pending"]))
+        done.set()
+
+    worker = threading.Thread(target=stop)
+    try:
+        with lock:
+            worker.start()
+            assert done.wait(2), "stop blocked on the monitor lock"
+        assert results == [(202, True)]
+        assert state.runner_status == RunnerStatus.STOPPING and state.error == "first"
+        assert sid not in SimulationRunner._manual_stop_requests
+    finally:
+        worker.join(timeout=3)
+
+
 def test_manual_stop_timeout_leaves_monitor_owned_state_stopping(monkeypatch):
     state = SimulationRunState(
         simulation_id="sim-timeout",
@@ -87,7 +118,7 @@ def test_manual_stop_timeout_leaves_monitor_owned_state_stopping(monkeypatch):
 
     class Monitor:
         def join(self, timeout):
-            assert timeout >= 30
+            assert 0 < timeout <= 2
 
         def is_alive(self):
             return True
@@ -105,9 +136,16 @@ def test_manual_stop_timeout_leaves_monitor_owned_state_stopping(monkeypatch):
     SimulationRunner._monitor_threads["sim-timeout"] = Monitor()
     SimulationRunner._processes.pop("sim-timeout", None)
     SimulationRunner._graph_memory_enabled.pop("sim-timeout", None)
+    monkeypatch.setattr(runner_module.ZepGraphMemoryManager, "get_updater", lambda _: object())
+    monkeypatch.setattr(runner_module.ZepGraphMemoryManager, "stop_updater",
+                        lambda _: pytest.fail("monitor owns the drain"))
+    monkeypatch.setitem(SimulationRunner._graph_memory_enabled, "sim-timeout", True)
 
     try:
         with pytest.raises(TimeoutError, match="仍在停止中"):
+            SimulationRunner.stop_simulation("sim-timeout")
+        assert state.runner_status == RunnerStatus.STOPPING
+        with pytest.raises(SimulationStopPending):
             SimulationRunner.stop_simulation("sim-timeout")
         assert state.runner_status == RunnerStatus.STOPPING
     finally:

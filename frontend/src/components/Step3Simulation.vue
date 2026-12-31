@@ -444,6 +444,10 @@ const handleStopSimulation = async () => {
   
   try {
     const res = await stopSimulation({ simulation_id: props.simulationId })
+    if (res.pending) {
+      addLog(res.error)
+      return
+    }
     
     if (res.success) {
       addLog(t('log.simStoppedSuccess'))

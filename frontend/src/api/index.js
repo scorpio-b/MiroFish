@@ -26,6 +26,9 @@ service.interceptors.request.use(
 service.interceptors.response.use(
   response => {
     const res = response.data
+    if (response.status === 202 && res.pending === true && response.config.url === '/api/simulation/stop') {
+      return res
+    }
     
     // 如果返回的状态码不是success，则抛出错误
     if (!res.success && res.success !== undefined) {
