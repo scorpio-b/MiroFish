@@ -266,7 +266,7 @@ def test_official_writeback_checks_receipts(local, monkeypatch, failure):
 @pytest.mark.parametrize("case, status", [
     ("lost_tail", 409), ("missing", 409), ("different_run", 409), ("bad_flag", 409),
     ("queued", 409), ("review", 409), ("empty", 409), ("missing_source", 409),
-    ("offline", 503), ("disabled", 200), ("verified", 200),
+    ("offline", 503), ("disabled", 200), ("verified", 200), ("busy_graph", 409),
 ])
 def test_restart_report_barrier(local, tmp_path, monkeypatch, case, status):
     from types import SimpleNamespace
@@ -319,6 +319,8 @@ def test_restart_report_barrier(local, tmp_path, monkeypatch, case, status):
         return SimpleNamespace(report_id="saved", status=report.ReportStatus.COMPLETED)
 
     monkeypatch.setattr(LocalMemoryClient, "_request", read)
+    if case == "busy_graph":
+        monkeypatch.setattr(report.ZepGraphMemoryManager, "get_simulation_ids_for_graph", lambda _: ["other"])
     monkeypatch.setattr(report.ReportManager, "get_report_by_simulation", cache)
     monkeypatch.setattr(report, "TaskManager", lambda: pytest.fail("unexpected report task"))
     app = Flask(__name__)
@@ -329,7 +331,7 @@ def test_restart_report_barrier(local, tmp_path, monkeypatch, case, status):
         if status == 200:
             assert response.get_json()["data"]["already_generated"]
     assert cached == ([sid] if status == 200 else [])
-    if case in ("lost_tail", "missing", "disabled", "different_run", "bad_flag"):
+    if case in ("lost_tail", "missing", "disabled", "different_run", "bad_flag", "busy_graph"):
         assert calls == []
 
 
@@ -369,3 +371,38 @@ def test_local_drain_returns_receipt_only_after_final_log(local, tmp_path, monke
     run_id = updater.client.graph.run_id
     assert state.memory_run == dict(enabled=True, graph_id=local.graph_id, simulation_id=sid, run_id=run_id, count=1)
     assert calls == [("activity/submit", run_id), ("activity/list", run_id)]
+
+
+def test_missing_updater_cannot_consume_tail(tmp_path, monkeypatch):
+    from app.services.simulation_runner import SimulationRunner as Runner, SimulationRunState
+
+    state = SimulationRunState("sim_lost")
+    monkeypatch.setattr(Runner, "_graph_memory_enabled", {state.simulation_id: True})
+    log = tmp_path / "actions.jsonl"
+    log.write_text('{"agent_id":1}\n')
+    with pytest.raises(RuntimeError, match="写回器已丢失"):
+        Runner._read_action_log(log, 0, state, "twitter", final=True)
+    assert not state.recent_actions
+
+
+def test_dropped_queue_item_has_no_receipt(local):
+    from app.services.zep_graph_memory_updater import ZepGraphMemoryUpdater
+
+    updater = ZepGraphMemoryUpdater(local.graph_id, simulation_id="sim_lost")
+    updater._total_activities = 1
+    with pytest.raises(RuntimeError, match="数量不一致"):
+        updater.stop()
+
+
+def test_cloud_profile_client_failure_keeps_official_fallback(local, monkeypatch):
+    from app.services import oasis_profile_generator as profiles
+
+    def unavailable(key):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(Config, "MEMORY_BACKEND", "zep")
+    monkeypatch.setattr(profiles, "get_zep_client", unavailable)
+    generator = profiles.OasisProfileGenerator(zep_api_key="unused", graph_id="cloud")
+    assert generator._search_zep_for_entity(None)["facts"] == []
+    with pytest.raises(ValueError, match="更换图谱"):
+        generator.set_graph_id(local.graph_id)
