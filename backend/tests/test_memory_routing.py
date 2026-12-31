@@ -21,6 +21,50 @@ def local(monkeypatch, tmp_path):
     return p
 
 
+@pytest.mark.parametrize("entry", ["constructor", "setter", "batch"])
+@pytest.mark.parametrize("backend", ["local", "zep"])
+def test_profile_graph_binding(local, monkeypatch, entry, backend):
+    from types import SimpleNamespace
+    from app.services import oasis_profile_generator as profiles
+    from app.utils.local_memory import LocalMemoryClient
+
+    monkeypatch.setattr(Config, "MEMORY_BACKEND", "zep")
+    monkeypatch.setattr(Config, "ZEP_API_KEY", "unused")
+    cloud = ProjectManager.create_project()
+    cloud.graph_id = "cloud"
+    ProjectManager.save_project(cloud)
+    target, other = (local, cloud) if backend == "local" else (cloud, local)
+    calls, clients = [], []
+
+    def search(**params):
+        calls.append(("zep", params["graph_id"], params["scope"]))
+        return SimpleNamespace(nodes=[], edges=[])
+
+    def make_cloud(key):
+        clients.append("zep")
+        return SimpleNamespace(graph=SimpleNamespace(search=search))
+
+    def request(self, route, **params):
+        assert route == "read/search" and self.project_id == local.project_id
+        calls.append(("local", params["graph_id"], params["scope"]))
+        return {"edges": [], "nodes": []}
+
+    monkeypatch.setattr(profiles, "get_zep_client", make_cloud)
+    monkeypatch.setattr(LocalMemoryClient, "_request", request)
+    generator = profiles.OasisProfileGenerator(graph_id=target.graph_id if entry == "constructor" else None)
+    if entry == "batch":
+        generator.generate_profiles_from_entities([], graph_id=target.graph_id)
+    elif entry == "setter":
+        generator.set_graph_id(target.graph_id)
+    assert generator.graph_id == target.graph_id
+    generator.set_graph_id(target.graph_id)
+    with pytest.raises(ValueError, match="更换图谱"):
+        generator.generate_profiles_from_entities([], graph_id=other.graph_id)
+    generator._search_zep_for_entity(SimpleNamespace(name="甲", uuid="n"))
+    assert sorted(calls) == [(backend, target.graph_id, s) for s in ("edges", "nodes")]
+    assert clients == (["zep"] if backend == "zep" else [])
+
+
 def test_old_project_and_switch(local, monkeypatch):
     assert not Config.validate()
     old = local.to_dict()
