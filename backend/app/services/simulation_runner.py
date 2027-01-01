@@ -667,7 +667,7 @@ class SimulationRunner:
                 cls._read_action_log(reddit_actions_log, reddit_position, state, "reddit", final=True)
             
             exit_code = process.poll()
-            if parallel and exit_code in (None, 0) and not (
+            if parallel and exit_code in (None, 0) and simulation_id not in cls._manual_stop_requests and not (
                 state.twitter_completed and state.reddit_completed
             ):
                 raise RuntimeError("双平台推演缺少结束标记，无法确认活动完整")
@@ -698,7 +698,7 @@ class SimulationRunner:
                         else RunnerStatus.COMPLETED
                     )
                     error_message = None
-                    if not manual_stop and monitor_error is not None:
+                    if monitor_error is not None:
                         desired_status = RunnerStatus.FAILED
                         error_message = str(monitor_error)
                     elif not manual_stop and exit_code not in (None, 0):
@@ -1061,17 +1061,19 @@ class SimulationRunner:
                 )
 
             state.runner_status = RunnerStatus.STOPPING
-            cls._manual_stop_requests.add(simulation_id)
             cls._save_run_state(state)
             cls._sync_simulation_status(simulation_id, RunnerStatus.STOPPING, state.error)
 
-            # 终止进程
+            # 只有实际发起终止才属于人工停止。迟到的请求不能覆盖已发生的退出。
             process = cls._processes.get(simulation_id)
-            if process and process.poll() is None:
+            exit_code = process.poll() if process is not None else None
+            if process is not None and exit_code is None:
+                cls._manual_stop_requests.add(simulation_id)
                 try:
                     cls._terminate_process(process, simulation_id)
                 except ProcessLookupError:
-                    pass
+                    cls._manual_stop_requests.discard(simulation_id)
+                    exit_code = process.poll()
                 except Exception as e:
                     logger.error(f"终止进程组失败: {simulation_id}, error={e}")
                     try:
@@ -1086,6 +1088,9 @@ class SimulationRunner:
             monitored = (not was_failed and monitor is not None
                          and monitor is not threading.current_thread() and monitor.is_alive())
             if not monitored:
+                if exit_code not in (None, 0) and simulation_id not in cls._manual_stop_requests:
+                    state.error = state.error or f"进程退出码: {exit_code}"
+                    state.writeback_only_failure = False
                 cloud_recovered = False
                 if cls._graph_memory_enabled.get(simulation_id, False):
                     try:

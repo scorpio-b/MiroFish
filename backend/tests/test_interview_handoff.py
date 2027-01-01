@@ -1,10 +1,12 @@
 """A live interview process is not a simulation still producing actions."""
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
 from flask import Flask
 
 from app.api import simulation as simulation_api
+from app.api import report_bp
 from app.services.simulation_manager import SimulationManager
 from app.services.simulation_runner import (
     RunnerStatus, SimulationRunner as Runner, SimulationRunState, ZepGraphMemoryManager,
@@ -158,6 +160,59 @@ def test_cloud_recovery_cannot_erase_producer_failure(tmp_path, monkeypatch, cod
     meta = SimulationManager().get_simulation(sid)
     assert run.runner_status == RunnerStatus.FAILED and meta.status.value == "failed"
     assert run.error == meta.error == first
+
+
+@pytest.mark.parametrize("early_exit", [7, -15, None])
+def test_stop_must_not_claim_an_already_exited_child(tmp_path, monkeypatch, early_exit):
+    monkeypatch.setattr(SimulationManager, "SIMULATION_DATA_DIR", str(tmp_path))
+    sid = SimulationManager().create_simulation("p", "graph").simulation_id
+    state = SimulationRunState(sid, runner_status=RunnerStatus.RUNNING,
+                               twitter_running=True, reddit_running=True)
+    child = SimpleNamespace(returncode=early_exit)
+    entered, resume = Event(), Event()
+
+    def poll():
+        if not entered.is_set():
+            entered.set()
+            assert resume.wait(5)
+        return child.returncode
+
+    child.poll = poll
+
+    def terminate(process, _):
+        assert process.returncode is None
+        process.returncode = -15
+
+    monitor = Thread(target=Runner._monitor_simulation, args=(sid,))
+    for attr, value in {
+        "RUN_STATE_DIR": str(tmp_path), "_run_states": {sid: state},
+        "_processes": {sid: child}, "_monitor_threads": {sid: monitor},
+        "_manual_stop_requests": set(), "_graph_memory_enabled": {sid: False},
+        "_terminate_process": terminate,
+    }.items():
+        monkeypatch.setattr(Runner, attr, value)
+    monkeypatch.setattr(ZepGraphMemoryManager, "_updaters", {})
+    app = Flask(__name__)
+    app.register_blueprint(simulation_api.simulation_bp)
+    app.register_blueprint(report_bp, url_prefix="/report")
+    client = app.test_client()
+    monitor.start()
+    try:
+        assert entered.wait(3)
+        result = client.post("/stop", json={"simulation_id": sid})
+        assert result.status_code == 202
+    finally:
+        resume.set()
+        monitor.join(5)
+    assert not monitor.is_alive() and sid not in Runner._manual_stop_requests
+    Runner._run_states.clear()
+    final = Runner.get_run_state(sid)
+    if early_exit is None:
+        assert final.runner_status == RunnerStatus.STOPPED and not final.error
+    else:
+        assert final.runner_status == RunnerStatus.FAILED
+        assert f"进程退出码: {early_exit}" in final.error
+        assert client.post("/report/generate", json={"simulation_id": sid}).status_code == 409
 
 
 def test_cleanup_keeps_first_local_failure_on_disk(tmp_path, monkeypatch):
