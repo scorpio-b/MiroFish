@@ -59,6 +59,13 @@ class SimulationStarting(RuntimeError):
     """The launch has not handed a process to the monitor yet."""
 
 
+def _unexpected_exit(code: int | None, manual_stop: bool) -> bool:
+    # 请求停止不是成功凭据。仅豁免运行器实际使用的终止信号。
+    if code in (None, 0):
+        return False
+    return not (manual_stop and not IS_WINDOWS and code in (-signal.SIGTERM, -signal.SIGKILL))
+
+
 @dataclass
 class AgentAction:
     """Agent动作记录"""
@@ -702,7 +709,7 @@ class SimulationRunner:
                     if monitor_error is not None:
                         desired_status = RunnerStatus.FAILED
                         error_message = str(monitor_error)
-                    elif not manual_stop and exit_code not in (None, 0):
+                    elif _unexpected_exit(exit_code, manual_stop):
                         desired_status = RunnerStatus.FAILED
                         main_log_path = os.path.join(sim_dir, "simulation.log")
                         error_info = ""
@@ -1095,7 +1102,9 @@ class SimulationRunner:
             monitored = (not was_failed and monitor is not None
                          and monitor is not threading.current_thread() and monitor.is_alive())
             if not monitored:
-                if exit_code not in (None, 0) and simulation_id not in cls._manual_stop_requests:
+                if process is not None and exit_code is None:
+                    exit_code = process.poll()
+                if _unexpected_exit(exit_code, simulation_id in cls._manual_stop_requests):
                     state.error = state.error or f"进程退出码: {exit_code}"
                     state.writeback_only_failure = False
                 cloud_recovered = False
@@ -1152,6 +1161,8 @@ class SimulationRunner:
         state = cls.get_run_state(simulation_id) or state
         if state.runner_status == RunnerStatus.FAILED:
             raise RuntimeError(state.error or "模拟停止失败")
+        if state.runner_status == RunnerStatus.COMPLETED:
+            return state
         if state.runner_status != RunnerStatus.STOPPED:
             raise RuntimeError(
                 f"模拟停止未达到终态: {simulation_id}, status={state.runner_status}"

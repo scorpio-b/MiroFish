@@ -216,6 +216,57 @@ def test_stop_must_not_claim_an_already_exited_child(tmp_path, monkeypatch, earl
         assert client.post("/report/generate", json={"simulation_id": sid}).status_code == 409
 
 
+@pytest.mark.parametrize("code, expected", [
+    (1, RunnerStatus.FAILED), (7, RunnerStatus.FAILED),
+    (0, RunnerStatus.STOPPED), (-15, RunnerStatus.STOPPED), (-9, RunnerStatus.STOPPED),
+])
+@pytest.mark.parametrize("monitored", [True, False])
+def test_exit_during_manual_stop(tmp_path, monkeypatch, code, expected, monitored):
+    sid = "sim-signal"
+    state = SimulationRunState(sid, runner_status=RunnerStatus.RUNNING)
+    process = SimpleNamespace(returncode=None)
+    process.poll = lambda: process.returncode
+    for attr, value in {
+        "RUN_STATE_DIR": str(tmp_path), "_run_states": {sid: state},
+        "_processes": {sid: process}, "_monitor_threads": {},
+        "_manual_stop_requests": set(), "_graph_memory_enabled": {sid: False},
+        "_terminate_process": lambda *_: setattr(process, "returncode", code),
+        "_sync_simulation_status": lambda *_: None,
+    }.items():
+        monkeypatch.setattr(Runner, attr, value)
+    if monitored:
+        monitor = SimpleNamespace(is_alive=lambda: sid in Runner._monitor_threads,
+                                  join=lambda timeout: Runner._monitor_simulation(sid))
+        Runner._monitor_threads[sid] = monitor
+    if expected == RunnerStatus.FAILED:
+        with pytest.raises(RuntimeError, match=f"进程退出码: {code}"):
+            Runner.stop_simulation(sid)
+    else:
+        assert Runner.stop_simulation(sid).runner_status == expected
+    Runner._run_states.clear()
+    assert Runner.get_run_state(sid).runner_status == expected
+
+
+def test_stop_racing_natural_completion_returns_completed(tmp_path, monkeypatch):
+    sid = "sim-finished"
+    state = SimulationRunState(sid, runner_status=RunnerStatus.RUNNING)
+    monitor = SimpleNamespace(is_alive=lambda: sid in Runner._monitor_threads,
+                              join=lambda timeout: Runner._monitor_simulation(sid))
+    for attr, value in {
+        "RUN_STATE_DIR": str(tmp_path), "_run_states": {sid: state},
+        "_processes": {sid: SimpleNamespace(poll=lambda: 0)}, "_monitor_threads": {sid: monitor},
+        "_manual_stop_requests": set(), "_graph_memory_enabled": {sid: False},
+        "_sync_simulation_status": lambda *_: None,
+    }.items():
+        monkeypatch.setattr(Runner, attr, value)
+    app = Flask(__name__)
+    app.register_blueprint(simulation_api.simulation_bp)
+    response = app.test_client().post("/stop", json={"simulation_id": sid})
+    assert response.status_code == 200
+    assert response.get_json()["data"]["runner_status"] == "completed"
+    assert state.runner_status == RunnerStatus.COMPLETED and not state.error
+
+
 @pytest.mark.parametrize("exit_before_poll", [False, True])
 def test_unmonitored_stop_preserves_failed_exit(tmp_path, monkeypatch, exit_before_poll):
     sid = "sim-exited"
