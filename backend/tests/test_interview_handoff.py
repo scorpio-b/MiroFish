@@ -19,6 +19,7 @@ from app.services.simulation_runner import (
      ("bad_tail", RunnerStatus.FAILED), ("drain", RunnerStatus.FAILED),
      ("bad_tail_and_drain", RunnerStatus.FAILED),
      ("exit", RunnerStatus.FAILED), ("manual", RunnerStatus.STOPPED),
+     ("manual_exit", RunnerStatus.FAILED), ("manual_signal", RunnerStatus.STOPPED),
      ("manual_bad_tail", RunnerStatus.FAILED)],
 )
 def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
@@ -30,7 +31,7 @@ def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
     for attr, value in {
         "RUN_STATE_DIR": str(tmp_path), "_run_states": {sid: state},
         "_processes": {sid: process}, "_graph_memory_enabled": {sid: True},
-        "_manual_stop_requests": {sid} if fault in ("manual", "manual_bad_tail") else set(),
+        "_manual_stop_requests": {sid} if (fault or "").startswith("manual") else set(),
         "_sync_simulation_status": lambda *_: None,
         "_terminate_process": lambda *_: setattr(process, "returncode", -15),
     }.items():
@@ -57,8 +58,10 @@ def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
         drained.append(state.runner_status)
         if fault in ("drain", "bad_tail_and_drain"):
             raise RuntimeError("receipt missing")
-        if fault == "exit":
+        if fault in ("exit", "manual_exit"):
             process.returncode = 1
+        if fault == "manual_signal":
+            process.returncode = -15
 
     def wait():
         waited.append(state.runner_status)
@@ -79,6 +82,8 @@ def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
     assert received == [("twitter", 1), ("reddit", 1), ("reddit", 2)]
     assert waited == [expected]
     assert Runner.get_run_state(sid).runner_status == expected
+    if fault == "manual_exit":
+        assert "访谈进程异常退出: 1" in state.error
     if fault in ("bad_tail_and_drain", "manual_bad_tail"):
         assert "活动日志损坏" in state.error
         assert "receipt missing" not in state.error

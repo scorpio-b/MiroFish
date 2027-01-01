@@ -757,9 +757,10 @@ class SimulationRunner:
                             desired_status = RunnerStatus.FAILED
                             error_message = error_message or f"图谱写入未完整完成: {error}"
 
-                    if interview_only and desired_status == RunnerStatus.COMPLETED:
+                    # 等待收尾锁或写回期间，访谈进程可能刚刚响应停止并异常退出。
+                    if interview_only and desired_status != RunnerStatus.FAILED:
                         late_exit = process.poll()
-                        if late_exit not in (None, 0):
+                        if _unexpected_exit(late_exit, manual_stop):
                             desired_status = RunnerStatus.FAILED
                             error_message = f"写回期间访谈进程异常退出: {late_exit}"
 
