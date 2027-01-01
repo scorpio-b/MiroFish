@@ -740,6 +740,11 @@ class ZepGraphMemoryManager:
         with cls._lock:
             return sorted(cls._updaters)
 
+    @staticmethod
+    def worker_active(updater: ZepGraphMemoryUpdater) -> bool:
+        worker = updater._worker_thread
+        return updater._running or (worker is not None and worker.is_alive())
+
     @classmethod
     def discard_inactive_updater(cls, simulation_id: str) -> bool:
         """Discard a failed, fully stopped updater during graph destruction."""
@@ -748,10 +753,7 @@ class ZepGraphMemoryManager:
             updater = cls._updaters.get(simulation_id)
             if updater is None:
                 return False
-            worker_alive = bool(
-                updater._worker_thread and updater._worker_thread.is_alive()
-            )
-            if updater._running or worker_alive:
+            if cls.worker_active(updater):
                 raise RuntimeError(
                     f"Zep updater for {simulation_id} is still active"
                 )

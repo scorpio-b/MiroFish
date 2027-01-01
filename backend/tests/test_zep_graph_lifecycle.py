@@ -1,6 +1,7 @@
 from datetime import datetime
 import threading
 
+import pytest
 from flask import Flask
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ from app.api import graph as graph_api
 from app.api import simulation as simulation_api
 from app.models.project import Project, ProjectStatus
 from app.services.simulation_manager import SimulationStatus
+from app.services.simulation_runner import RunnerStatus, SimulationRunState
 from app.models.task import TaskStatus
 
 
@@ -110,10 +112,55 @@ def test_graph_delete_cannot_discard_an_updater_during_finalization(monkeypatch)
     lock.acquire()
     try:
         assert graph_api._active_graph_consumers("graph-1") == ["sim-finalizing"]
+        with pytest.raises(graph_api.GraphInUseError, match="sim-finalizing"):
+            graph_api._delete_cloud_graph_if_present("graph-1")
     finally:
         lock.release()
 
     assert discarded == []
+
+
+@pytest.mark.parametrize("blocker", ["interview", "reader", "worker", "delete_error", None])
+def test_reset_only_discards_failed_writers_after_deletion(monkeypatch, blocker):
+    project = _project(ProjectStatus.GRAPH_COMPLETED)
+    runner = graph_api.SimulationRunner
+    manager = graph_api.ZepGraphMemoryManager
+    sid = "sim-failed"
+    state = SimulationRunState(sid, runner_status=RunnerStatus.FAILED, error="first")
+    writers = {
+        key: SimpleNamespace(graph_id="graph-1", _worker_thread=None,
+                             _running=key == "other" and blocker == "worker")
+        for key in (sid, "other")
+    }
+    monkeypatch.setattr(manager, "_updaters", writers.copy())
+    monkeypatch.setattr(runner, "_graph_memory_enabled", dict.fromkeys(writers, True))
+    monkeypatch.setattr(runner, "get_run_state", lambda _: state)
+    monkeypatch.setattr(runner, "get_running_simulations", lambda: [sid] if blocker == "interview" else [])
+    monkeypatch.setattr(graph_api.SimulationManager, "list_simulations", lambda self: [
+        SimpleNamespace(simulation_id=sid, graph_id="graph-1")])
+    monkeypatch.setattr(graph_api, "get_graph_readers", lambda _: ["report"] if blocker == "reader" else [])
+    monkeypatch.setattr(graph_api.ProjectManager, "get_project", lambda _: project)
+    monkeypatch.setattr(graph_api.ProjectManager, "save_project", lambda _: None)
+    monkeypatch.setattr(graph_api, "local_for_graph", lambda *a, **kw: None)
+    deleted = []
+
+    def delete(graph_id):
+        if blocker == "delete_error":
+            raise TimeoutError("not confirmed")
+        deleted.append(graph_id)
+
+    monkeypatch.setattr(graph_api, "_builder", lambda _: SimpleNamespace(delete_graph=delete))
+    with Flask(__name__).test_request_context("/reset", method="POST"):
+        if blocker == "delete_error":
+            with pytest.raises(TimeoutError, match="not confirmed"):
+                graph_api.reset_project("proj-1")
+        else:
+            _, status = _json_result(graph_api.reset_project("proj-1"))
+            assert status == (409 if blocker else 200)
+    assert deleted == ([] if blocker else ["graph-1"])
+    assert manager._updaters == (writers if blocker else {})
+    assert runner._graph_memory_enabled == (dict.fromkeys(writers, True) if blocker else {})
+    assert project.graph_id == ("graph-1" if blocker else None)
 
 
 def test_repeated_build_request_reuses_the_existing_task(monkeypatch):

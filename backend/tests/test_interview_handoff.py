@@ -215,6 +215,22 @@ def test_stop_must_not_claim_an_already_exited_child(tmp_path, monkeypatch, earl
         assert client.post("/report/generate", json={"simulation_id": sid}).status_code == 409
 
 
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_failed_interview_can_exit_without_writer(monkeypatch, shutdown):
+    sid = "sim-failed-live"
+    state = SimulationRunState(sid, runner_status=RunnerStatus.FAILED, error="first")
+    process = SimpleNamespace(poll=lambda: None)
+    released = []
+    monkeypatch.setattr(Runner, "_processes", {sid: process})
+    monkeypatch.setattr(Runner, "_run_states", {sid: state})
+    monkeypatch.setattr(Runner, "_terminate_process", lambda child, _: released.append(child))
+    monkeypatch.setattr(ZepGraphMemoryManager, "_updaters", {})
+    with pytest.raises(RuntimeError, match="first"):
+        Runner.stop_simulation(sid, shutdown=shutdown)
+    assert released == [process]
+    assert state.runner_status == RunnerStatus.FAILED and state.error == "first"
+
+
 def test_cleanup_keeps_first_local_failure_on_disk(tmp_path, monkeypatch):
     monkeypatch.setattr(SimulationManager, "SIMULATION_DATA_DIR", str(tmp_path))
     sid = SimulationManager().create_simulation("p", "graph").simulation_id

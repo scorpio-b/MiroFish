@@ -1040,6 +1040,12 @@ class SimulationRunner:
             if not shutdown and simulation_id in cls._manual_stop_requests:
                 raise SimulationStopPending("模拟仍在停止中，请稍后查询状态")
             was_failed = state.runner_status == RunnerStatus.FAILED
+            if was_failed and pending_updater is None:
+                # 旧局可能已失去写回器。访谈进程仍需退出，不能因此清除原故障。
+                process = cls._processes.get(simulation_id)
+                if process is not None and process.poll() is None:
+                    cls._terminate_process(process, simulation_id)
+                    raise RuntimeError(state.error or "模拟失败")
             retrying_finalization = (
                 pending_updater is not None
                 and state.runner_status in {

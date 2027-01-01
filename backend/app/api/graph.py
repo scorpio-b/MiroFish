@@ -43,23 +43,13 @@ def _active_graph_consumers(graph_id: str) -> list[str]:
         f"report:{reader_id}"
         for reader_id in get_graph_readers(graph_id)
     }
-    for simulation_id in ZepGraphMemoryManager.get_simulation_ids_for_graph(graph_id):
-        finalization_lock = SimulationRunner._finalization_lock(simulation_id)
-        if not finalization_lock.acquire(blocking=False):
-            active.add(simulation_id)
-            continue
-        try:
-            run_state = SimulationRunner.get_run_state(simulation_id)
-            if run_state and run_state.runner_status == RunnerStatus.FAILED:
-                # reset/delete is the explicit recovery path for an incomplete,
-                # non-replayable write. Serialize it against a retry drain.
-                ZepGraphMemoryManager.discard_inactive_updater(simulation_id)
-                SimulationRunner._graph_memory_enabled.pop(simulation_id, None)
-                continue
-            active.add(simulation_id)
-        finally:
-            finalization_lock.release()
     running = set(SimulationRunner.get_running_simulations())
+    for simulation_id in ZepGraphMemoryManager.get_simulation_ids_for_graph(graph_id):
+        run_state = SimulationRunner.get_run_state(simulation_id)
+        updater = ZepGraphMemoryManager.get_updater(simulation_id)
+        if (simulation_id in running or not run_state or run_state.runner_status != RunnerStatus.FAILED
+                or not updater or ZepGraphMemoryManager.worker_active(updater)):
+            active.add(simulation_id)
     active_runner_statuses = {
         RunnerStatus.STARTING,
         RunnerStatus.RUNNING,
@@ -91,7 +81,14 @@ def _delete_cloud_graph_if_present(graph_id: str | None) -> None:
     # Keep the consumer check and Cloud mutation in one critical section. The
     # callers that also clear local references hold this re-entrant lock around
     # both operations.
-    with graph_lifecycle_lock(graph_id):
+    with graph_lifecycle_lock(graph_id), ExitStack() as guards:
+        # 禁止与失败局重新收尾交错。检查和删图失败时保留所有恢复信息。
+        writers = ZepGraphMemoryManager.get_simulation_ids_for_graph(graph_id)
+        for sid in writers:
+            lock = SimulationRunner._finalization_lock(sid)
+            if not lock.acquire(blocking=False):
+                raise GraphInUseError(f"Graph {graph_id} is in use by {sid}")
+            guards.callback(lock.release)
         active_simulations = _active_graph_consumers(graph_id)
         if active_simulations:
             raise GraphInUseError(
@@ -102,6 +99,9 @@ def _delete_cloud_graph_if_present(graph_id: str | None) -> None:
             _builder(local_for_graph(graph_id, require_complete=True)).delete_graph(graph_id)
         except NotFoundError:
             logger.info("Zep Cloud graph already absent: %s", graph_id)
+        for sid in writers:
+            if ZepGraphMemoryManager.discard_inactive_updater(sid):
+                SimulationRunner._graph_memory_enabled.pop(sid, None)
 
 
 def _clear_project_graph_reference(project) -> None:
