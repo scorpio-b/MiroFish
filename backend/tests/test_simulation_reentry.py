@@ -141,6 +141,49 @@ def test_concurrent_first_starts_have_one_owner(prepared, monkeypatch):
     popen.assert_called_once()
 
 
+@pytest.mark.parametrize("snapshot_exists", [False, True])
+def test_slow_reader_cannot_replace_live_launch(prepared, monkeypatch, snapshot_exists):
+    path, start, popen = prepared
+    sid = path.name
+    load = R._load_run_state
+    missed, resume, initializing, release = Event(), Event(), Event(), Event()
+
+    def slow_load(key):
+        if missed.is_set():
+            return load(key)
+        missed.set()
+        assert resume.wait(5)
+        return load(key) if snapshot_exists else None
+
+    def initialize(*args):
+        initializing.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(R, "_load_run_state", slow_load)
+    monkeypatch.setattr(runner.ZepGraphMemoryManager, "create_updater", initialize)
+    app = Flask(__name__)
+    app.register_blueprint(api.simulation_bp)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reader = pool.submit(R.get_run_state, sid)
+        try:
+            assert missed.wait(3)
+            launch = pool.submit(start, enable_graph_memory_update=True)
+            assert initializing.wait(3)
+            current = R.get_run_state(sid)
+            assert current.launching
+            resume.set()
+            observed = reader.result(timeout=3)
+            response = app.test_client().post("/stop", json={"simulation_id": sid})
+            assert response.status_code == 409
+            assert observed is current and R.get_run_state(sid) is current
+            popen.assert_not_called()
+        finally:
+            resume.set()
+            release.set()
+        assert launch.result(timeout=5).status_code == 200
+    popen.assert_called_once()
+
+
 def test_stop_rejected_during_launch_then_accepted(prepared):
     path, start, popen = prepared
     entered, release = Event(), Event()

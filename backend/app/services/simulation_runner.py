@@ -301,14 +301,15 @@ class SimulationRunner:
     @classmethod
     def get_run_state(cls, simulation_id: str) -> Optional[SimulationRunState]:
         """获取运行状态"""
-        if simulation_id in cls._run_states:
-            return cls._run_states[simulation_id]
+        current = cls._run_states.get(simulation_id)
+        if current is not None:
+            return current
         
-        # 尝试从文件加载
+        # 读盘期间启动线程可能已发布带 launching 标志的对象，不能用快照覆盖。
         state = cls._load_run_state(simulation_id)
-        if state:
-            cls._run_states[simulation_id] = state
-        return state
+        if state is None:
+            return cls._run_states.get(simulation_id)
+        return cls._run_states.setdefault(simulation_id, state)
     
     @classmethod
     def _load_run_state(cls, simulation_id: str) -> Optional[SimulationRunState]:
