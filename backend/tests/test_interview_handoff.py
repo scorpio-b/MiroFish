@@ -18,7 +18,8 @@ from app.services.simulation_runner import (
     [(None, RunnerStatus.COMPLETED), ("missing_end", RunnerStatus.FAILED),
      ("bad_tail", RunnerStatus.FAILED), ("drain", RunnerStatus.FAILED),
      ("bad_tail_and_drain", RunnerStatus.FAILED),
-     ("exit", RunnerStatus.FAILED), ("manual", RunnerStatus.STOPPED)],
+     ("exit", RunnerStatus.FAILED), ("manual", RunnerStatus.STOPPED),
+     ("manual_bad_tail", RunnerStatus.FAILED)],
 )
 def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
     sid = "sim_handoff"
@@ -29,7 +30,7 @@ def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
     for attr, value in {
         "RUN_STATE_DIR": str(tmp_path), "_run_states": {sid: state},
         "_processes": {sid: process}, "_graph_memory_enabled": {sid: True},
-        "_manual_stop_requests": {sid} if fault == "manual" else set(),
+        "_manual_stop_requests": {sid} if fault in ("manual", "manual_bad_tail") else set(),
         "_sync_simulation_status": lambda *_: None,
         "_terminate_process": lambda *_: setattr(process, "returncode", -15),
     }.items():
@@ -48,7 +49,7 @@ def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
             stream.write('id":2}\n')
             if fault != "missing_end":
                 stream.write(end)
-            if fault in ("bad_tail", "bad_tail_and_drain"):
+            if fault in ("bad_tail", "bad_tail_and_drain", "manual_bad_tail"):
                 stream.write('{"agent_')
         return True
 
@@ -78,7 +79,7 @@ def test_parallel_interview_handoff(tmp_path, monkeypatch, fault, expected):
     assert received == [("twitter", 1), ("reddit", 1), ("reddit", 2)]
     assert waited == [expected]
     assert Runner.get_run_state(sid).runner_status == expected
-    if fault == "bad_tail_and_drain":
+    if fault in ("bad_tail_and_drain", "manual_bad_tail"):
         assert "活动日志损坏" in state.error
         assert "receipt missing" not in state.error
     assert sid not in Runner._processes
@@ -213,6 +214,32 @@ def test_stop_must_not_claim_an_already_exited_child(tmp_path, monkeypatch, earl
         assert final.runner_status == RunnerStatus.FAILED
         assert f"进程退出码: {early_exit}" in final.error
         assert client.post("/report/generate", json={"simulation_id": sid}).status_code == 409
+
+
+@pytest.mark.parametrize("exit_before_poll", [False, True])
+def test_unmonitored_stop_preserves_failed_exit(tmp_path, monkeypatch, exit_before_poll):
+    sid = "sim-exited"
+    child = SimpleNamespace(returncode=7 if exit_before_poll else None)
+    child.poll = lambda: child.returncode
+
+    def lost(process, _):
+        assert not exit_before_poll
+        process.returncode = 7
+        raise ProcessLookupError
+
+    state = SimulationRunState(sid, runner_status=RunnerStatus.RUNNING)
+    for attr, value in {
+        "RUN_STATE_DIR": str(tmp_path), "_run_states": {sid: state},
+        "_processes": {sid: child}, "_monitor_threads": {},
+        "_graph_memory_enabled": {}, "_manual_stop_requests": set(),
+        "_terminate_process": lost, "_sync_simulation_status": lambda *_: None,
+    }.items():
+        monkeypatch.setattr(Runner, attr, value)
+    with pytest.raises(RuntimeError, match="进程退出码: 7"):
+        Runner.stop_simulation(sid)
+    Runner._run_states.clear()
+    assert Runner.get_run_state(sid).runner_status == RunnerStatus.FAILED
+    assert sid not in Runner._manual_stop_requests
 
 
 @pytest.mark.parametrize("shutdown", [False, True])
