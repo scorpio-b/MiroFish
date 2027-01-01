@@ -11,6 +11,8 @@ from datetime import datetime
 from queue import Queue, Empty
 
 from ..config import Config
+from ..utils.memory_backend import local_for_graph
+from ..utils.local_memory import LocalMemoryClient
 from ..utils.logger import get_logger
 from ..utils.locale import get_locale, set_locale
 from ..utils.zep import (
@@ -257,10 +259,11 @@ class ZepGraphMemoryUpdater:
         self.simulation_id = simulation_id or "unknown"
         self.api_key = api_key or Config.ZEP_API_KEY
         
-        if not self.api_key:
+        local = local_for_graph(graph_id)
+        if not self.api_key and local is None:
             raise ValueError("ZEP_API_KEY未配置")
         
-        self.client = get_zep_client(self.api_key)
+        self.client = local or get_zep_client(self.api_key)
         
         # 活动队列
         self._activity_queue: Queue = Queue()
@@ -285,6 +288,8 @@ class ZepGraphMemoryUpdater:
         self._skipped_count = 0     # 被过滤跳过的活动数（DO_NOTHING）
         self._failed_batches: List[Dict[str, Any]] = []
         self._pending_episode_uuids: List[str] = []
+        self._local_deadline: float | None = None
+        self._local_hard_deadline: float | None = None
         
         logger.info(f"ZepGraphMemoryUpdater 初始化完成: graph_id={graph_id}, batch_size={self.BATCH_SIZE}")
     
@@ -310,9 +315,19 @@ class ZepGraphMemoryUpdater:
         self._worker_thread.start()
         logger.info(f"ZepGraphMemoryUpdater 已启动: graph_id={self.graph_id}")
     
+    def _drain_deadline(self) -> float:
+        # 同一写回器再次进入清理时不能重新获得完整等待窗口。
+        if self._local_deadline is not None:
+            return self._local_deadline
+        deadline = time.monotonic() + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+        if isinstance(self.client, LocalMemoryClient):
+            self._local_deadline = deadline
+            self._local_hard_deadline = deadline + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+        return deadline
+
     def stop(self):
-        """Drain the worker, flush tail events, and wait for Cloud ingestion."""
-        deadline = time.time() + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+        """Drain the worker, flush tail events, and wait for verified ingestion."""
+        deadline = self._drain_deadline()
         # Serialize the accepting->closed transition with add_activity's
         # check+enqueue operation. This closes the small race where a producer
         # could enqueue after both the worker and final flush had exited.
@@ -320,7 +335,7 @@ class ZepGraphMemoryUpdater:
             self._running = False
 
         if self._worker_thread and self._worker_thread.is_alive():
-            join_timeout = max(0.0, deadline - time.time())
+            join_timeout = max(0.0, deadline - time.monotonic())
             self._worker_thread.join(timeout=join_timeout)
             if self._worker_thread.is_alive():
                 raise TimeoutError(
@@ -346,6 +361,11 @@ class ZepGraphMemoryUpdater:
                    f"items_sent={self._total_items_sent}, "
                    f"failed={self._failed_count}, "
                    f"skipped={self._skipped_count}")
+        if isinstance(self.client, LocalMemoryClient):
+            if self._total_items_sent != self._total_activities:
+                raise RuntimeError("本地活动接收与写回数量不一致")
+            return dict(enabled=True, graph_id=self.graph_id, simulation_id=self.simulation_id,
+                        run_id=self.client.graph.run_id, count=self._total_items_sent)
     
     def add_activity(self, activity: AgentActivity):
         """
@@ -488,7 +508,7 @@ class ZepGraphMemoryUpdater:
 
         processed_count = 0
         for payload_activities, combined_text in self._build_episode_payloads(activities):
-            if deadline is not None and time.time() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise _DrainDeadlineExceeded(processed_count)
             try:
                 episode = self.client.graph.add(
@@ -578,7 +598,7 @@ class ZepGraphMemoryUpdater:
                 continue
             display_name = self._get_platform_display_name(platform)
             logger.info(f"发送{display_name}平台剩余的 {len(buffer)} 条活动")
-            if deadline is not None and time.time() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(
                     "Zep updater drain deadline elapsed before flushing all activities"
                 )
@@ -601,14 +621,32 @@ class ZepGraphMemoryUpdater:
         if not pending:
             return
 
-        if deadline is None:
-            deadline = time.time() + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS
+        local = isinstance(self.client, LocalMemoryClient)
+        if deadline is None or local:
+            deadline = self._drain_deadline()
         while pending:
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
+                if local:
+                    reason = "达到总时限" if deadline == self._local_hard_deadline else "未取得新进展"
+                    raise TimeoutError(f"本地活动写回超时（{reason}），仍有 {len(pending)} 批待核验")
                 raise TimeoutError(
                     f"Zep simulation ingestion timed out with {len(pending)} "
                     "episode(s) pending"
                 )
+            if local:
+                confirmed = pending.intersection(self.client.graph.verified_activities())
+                now = time.monotonic()
+                if now >= deadline:
+                    continue  # 在途查询晚到，不能越过截止时间或延长窗口。
+                if confirmed:
+                    pending.difference_update(confirmed)
+                    self._pending_episode_uuids = sorted(pending)
+                    deadline = min(now + ZEP_INGESTION_WAIT_TIMEOUT_SECONDS, self._local_hard_deadline)
+                    self._local_deadline = deadline
+                    logger.info("本地活动写回新增核验 %d 批，剩余 %d 批", len(confirmed), len(pending))
+                if pending:
+                    time.sleep(min(3, deadline - now))
+                continue
             for episode_uuid in list(pending):
                 episode = call_zep_read_with_retry(
                     lambda: self.client.graph.episode.get(uuid_=episode_uuid),
@@ -702,6 +740,11 @@ class ZepGraphMemoryManager:
         with cls._lock:
             return sorted(cls._updaters)
 
+    @staticmethod
+    def worker_active(updater: ZepGraphMemoryUpdater) -> bool:
+        worker = updater._worker_thread
+        return updater._running or (worker is not None and worker.is_alive())
+
     @classmethod
     def discard_inactive_updater(cls, simulation_id: str) -> bool:
         """Discard a failed, fully stopped updater during graph destruction."""
@@ -710,10 +753,7 @@ class ZepGraphMemoryManager:
             updater = cls._updaters.get(simulation_id)
             if updater is None:
                 return False
-            worker_alive = bool(
-                updater._worker_thread and updater._worker_thread.is_alive()
-            )
-            if updater._running or worker_alive:
+            if cls.worker_active(updater):
                 raise RuntimeError(
                     f"Zep updater for {simulation_id} is still active"
                 )
@@ -738,11 +778,12 @@ class ZepGraphMemoryManager:
         # polling. Crucially, only remove the updater after a successful drain;
         # on failure it remains visible to report/deletion barriers and can be
         # stopped again.
-        updater.stop()
+        receipt = updater.stop()
         with cls._lock:
             if cls._updaters.get(simulation_id) is updater:
                 cls._updaters.pop(simulation_id, None)
         logger.info(f"已停止图谱记忆更新器: simulation_id={simulation_id}")
+        return receipt
     
     # 防止 stop_all 重复调用的标志
     _stop_all_done = False

@@ -398,7 +398,7 @@ const doStartSimulation = async () => {
     const params = {
       simulation_id: props.simulationId,
       platform: 'parallel',
-      force: true,  // 强制重新开始
+      force: false,
       enable_graph_memory_update: true  // 开启动态图谱更新
     }
     
@@ -410,11 +410,9 @@ const doStartSimulation = async () => {
     addLog(t('log.graphMemoryUpdateEnabled'))
     
     const res = await startSimulation(params)
-    
+    if (disposed) return
+
     if (res.success && res.data) {
-      if (res.data.force_restarted) {
-        addLog(t('log.oldSimCleared'))
-      }
       addLog(t('log.engineStarted'))
       addLog(`  ├─ PID: ${res.data.process_pid || '-'}`)
       
@@ -446,6 +444,10 @@ const handleStopSimulation = async () => {
   
   try {
     const res = await stopSimulation({ simulation_id: props.simulationId })
+    if (res.pending) {
+      addLog(res.error)
+      return
+    }
     
     if (res.success) {
       addLog(t('log.simStoppedSuccess'))
@@ -489,15 +491,31 @@ const stopPolling = () => {
 const prevTwitterRound = ref(0)
 const prevRedditRound = ref(0)
 
-const fetchRunStatus = async () => {
+let disposed = false
+const fetchRunStatus = async (initial = false) => {
   if (!props.simulationId) return
-  
+
   try {
     const res = await getRunStatus(props.simulationId)
-    
+    if (disposed) return
+    if (initial && (!res.success || res.data?.simulation_id !== props.simulationId ||
+        !res.data?.runner_status)) {
+      throw new Error(res.error || t('common.unknownError'))
+    }
     if (res.success && res.data) {
       const data = res.data
-      
+      if (initial) {
+        if (data.runner_status === 'idle') return doStartSimulation()
+        if (['starting', 'running', 'paused', 'stopping'].includes(data.runner_status)) {
+          phase.value = 1
+          emit('update-status', 'processing')
+          startStatusPolling()
+          startDetailPolling()
+        } else if (!['completed', 'stopped', 'failed'].includes(data.runner_status)) {
+          throw new Error(t('common.unknownError'))
+        }
+        fetchRunStatusDetail()
+      }
       runStatus.value = data
       
       // 分别检测各平台的轮次变化并输出日志
@@ -519,7 +537,7 @@ const fetchRunStatus = async () => {
       // terminal state after the Zep ingestion barrier has completed.
       if (isFailed) {
         addLog(t('log.simFailed') + (data.error ? `: ${data.error}` : ''))
-        phase.value = 2
+        phase.value = 0
         stopPolling()
         emit('update-status', 'error')
       } else if (isCompleted) {
@@ -530,6 +548,10 @@ const fetchRunStatus = async () => {
       }
     }
   } catch (err) {
+    if (initial && !disposed) {
+      addLog(t('log.startFailed', { error: err.message }))
+      emit('update-status', 'error')
+    }
     console.warn('获取运行状态失败:', err)
   }
 }
@@ -691,11 +713,12 @@ watch(() => props.systemLogs?.length, () => {
 onMounted(() => {
   addLog(t('log.step3Init'))
   if (props.simulationId) {
-    doStartSimulation()
+    fetchRunStatus(true)
   }
 })
 
 onUnmounted(() => {
+  disposed = true
   stopPolling()
 })
 </script>

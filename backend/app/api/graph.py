@@ -13,6 +13,7 @@ from zep_cloud import NotFoundError
 
 from . import graph_bp
 from ..config import Config
+from ..utils.memory_backend import local_for_graph, local_for_project
 from ..services.ontology_generator import OntologyGenerator
 from ..services.graph_builder import BatchSubmission, GraphBuilderService
 from ..services.text_processor import TextProcessor
@@ -42,22 +43,13 @@ def _active_graph_consumers(graph_id: str) -> list[str]:
         f"report:{reader_id}"
         for reader_id in get_graph_readers(graph_id)
     }
+    running = set(SimulationRunner.get_running_simulations())
     for simulation_id in ZepGraphMemoryManager.get_simulation_ids_for_graph(graph_id):
-        finalization_lock = SimulationRunner._finalization_lock(simulation_id)
-        if not finalization_lock.acquire(blocking=False):
+        run_state = SimulationRunner.get_run_state(simulation_id)
+        updater = ZepGraphMemoryManager.get_updater(simulation_id)
+        if (simulation_id in running or not run_state or run_state.runner_status != RunnerStatus.FAILED
+                or not updater or ZepGraphMemoryManager.worker_active(updater)):
             active.add(simulation_id)
-            continue
-        try:
-            run_state = SimulationRunner.get_run_state(simulation_id)
-            if run_state and run_state.runner_status == RunnerStatus.FAILED:
-                # reset/delete is the explicit recovery path for an incomplete,
-                # non-replayable write. Serialize it against a retry drain.
-                ZepGraphMemoryManager.discard_inactive_updater(simulation_id)
-                SimulationRunner._graph_memory_enabled.pop(simulation_id, None)
-                continue
-            active.add(simulation_id)
-        finally:
-            finalization_lock.release()
     active_runner_statuses = {
         RunnerStatus.STARTING,
         RunnerStatus.RUNNING,
@@ -68,9 +60,17 @@ def _active_graph_consumers(graph_id: str) -> list[str]:
         if simulation.graph_id != graph_id:
             continue
         run_state = SimulationRunner.get_run_state(simulation.simulation_id)
-        if run_state and run_state.runner_status in active_runner_statuses:
+        if simulation.simulation_id in running or (
+            run_state and run_state.runner_status in active_runner_statuses
+        ):
             active.add(simulation.simulation_id)
     return sorted(active)
+
+
+def _builder(local):
+    if local is not None:
+        return GraphBuilderService(local_client=local)
+    return GraphBuilderService(api_key=Config.ZEP_API_KEY)
 
 
 def _delete_cloud_graph_if_present(graph_id: str | None) -> None:
@@ -81,7 +81,14 @@ def _delete_cloud_graph_if_present(graph_id: str | None) -> None:
     # Keep the consumer check and Cloud mutation in one critical section. The
     # callers that also clear local references hold this re-entrant lock around
     # both operations.
-    with graph_lifecycle_lock(graph_id):
+    with graph_lifecycle_lock(graph_id), ExitStack() as guards:
+        # 禁止与失败局重新收尾交错。检查和删图失败时保留所有恢复信息。
+        writers = ZepGraphMemoryManager.get_simulation_ids_for_graph(graph_id)
+        for sid in writers:
+            lock = SimulationRunner._finalization_lock(sid)
+            if not lock.acquire(blocking=False):
+                raise GraphInUseError(f"Graph {graph_id} is in use by {sid}")
+            guards.callback(lock.release)
         active_simulations = _active_graph_consumers(graph_id)
         if active_simulations:
             raise GraphInUseError(
@@ -89,9 +96,12 @@ def _delete_cloud_graph_if_present(graph_id: str | None) -> None:
                 f"{', '.join(active_simulations)}"
             )
         try:
-            GraphBuilderService(api_key=Config.ZEP_API_KEY).delete_graph(graph_id)
+            _builder(local_for_graph(graph_id, require_complete=True)).delete_graph(graph_id)
         except NotFoundError:
             logger.info("Zep Cloud graph already absent: %s", graph_id)
+        for sid in writers:
+            if ZepGraphMemoryManager.discard_inactive_updater(sid):
+                SimulationRunner._graph_memory_enabled.pop(sid, None)
 
 
 def _clear_project_graph_reference(project) -> None:
@@ -482,16 +492,6 @@ def _build_graph_impl():
     try:
         logger.info("=== 开始构建图谱 ===")
         
-        # 检查配置
-        errors = []
-        if not Config.ZEP_API_KEY:
-            errors.append(t('api.zepApiKeyMissing'))
-        if errors:
-            logger.error(f"配置错误: {errors}")
-            return jsonify({
-                "success": False,
-                "error": t('api.configError', details="; ".join(errors))
-            }), 500
         
         # 解析请求
         data = request.get_json() or {}
@@ -511,6 +511,12 @@ def _build_graph_impl():
                 "success": False,
                 "error": t('api.projectNotFound', id=project_id)
             }), 404
+
+        if not Config.ZEP_API_KEY and local_for_project(project) is None:
+            return jsonify({
+                "success": False,
+                "error": t('api.configError', details=t('api.zepApiKeyMissing'))
+            }), 500
 
         # 检查项目状态
         force = data.get('force', False)  # 强制重新构建
@@ -546,7 +552,7 @@ def _build_graph_impl():
                 and project.zep_batch_id
                 and project.zep_batch_operation_id
             ):
-                builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+                builder = _builder(local_for_project(project))
                 batch_summary = builder.get_batch_summary(project.zep_batch_id)
                 if getattr(batch_summary, "status", None) in {
                     "queued",
@@ -660,7 +666,7 @@ def _build_graph_impl():
                 )
                 
                 # 创建图谱构建服务
-                builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+                builder = _builder(local_for_project(project))
                 
                 # 分块
                 task_manager.update_task(
@@ -882,13 +888,14 @@ def get_graph_data(graph_id: str):
     获取图谱数据（节点和边）
     """
     try:
-        if not Config.ZEP_API_KEY:
+        local = local_for_graph(graph_id)
+        if not Config.ZEP_API_KEY and not local:
             return jsonify({
                 "success": False,
                 "error": t('api.zepApiKeyMissing')
             }), 500
         
-        builder = GraphBuilderService(api_key=Config.ZEP_API_KEY)
+        builder = _builder(local)
         graph_data = builder.get_graph_data(graph_id)
         
         return jsonify({
@@ -910,7 +917,7 @@ def delete_graph(graph_id: str):
     删除Zep图谱
     """
     try:
-        if not Config.ZEP_API_KEY:
+        if not Config.ZEP_API_KEY and not local_for_graph(graph_id):
             return jsonify({
                 "success": False,
                 "error": t('api.zepApiKeyMissing')

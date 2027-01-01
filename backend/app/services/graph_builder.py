@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from zep_cloud import BatchAddItem, EntityEdgeSourceTarget, NotFoundError
 
 from ..config import Config
+from ..utils.local_memory import LocalMemoryClient
 from ..models.task import TaskManager, TaskStatus
 from ..utils.zep_paging import fetch_all_nodes, fetch_all_edges
 from ..utils.ontology import (
@@ -64,12 +65,12 @@ class GraphBuilderService:
     负责调用Zep API构建知识图谱
     """
     
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, *, local_client=None):
         self.api_key = api_key or Config.ZEP_API_KEY
-        if not self.api_key:
+        if not self.api_key and local_client is None:
             raise ValueError("ZEP_API_KEY 未配置")
         
-        self.client = get_zep_client(self.api_key)
+        self.client = local_client or get_zep_client(self.api_key)
         self.task_manager = TaskManager()
     
     def build_graph_async(
@@ -224,7 +225,8 @@ class GraphBuilderService:
     ) -> str:
         """Create a graph with a caller-durable ID and reconcile lost replies."""
 
-        graph_id = graph_id or f"mirofish_{uuid.uuid4().hex[:16]}"
+        prefix = "mirofish_local" if isinstance(self.client, LocalMemoryClient) else "mirofish"
+        graph_id = graph_id or f"{prefix}_{uuid.uuid4().hex[:16]}"
         # Persist the client-generated ID before the non-idempotent POST so a
         # later reset can clean up a graph whose successful response was lost.
         if graph_id_callback:
@@ -312,6 +314,9 @@ class GraphBuilderService:
     
     def set_ontology(self, graph_id: str, ontology: Dict[str, Any]):
         """设置图谱本体（公开方法）"""
+        if isinstance(self.client, LocalMemoryClient):
+            self.client.graph.set_ontology(graph_id, ontology)
+            return
         import warnings
         from typing import Optional
         from pydantic import Field

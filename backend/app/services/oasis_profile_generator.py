@@ -17,6 +17,7 @@ from datetime import datetime
 
 from openai import OpenAI
 from ..config import Config
+from ..utils.memory_backend import local_for_graph
 from ..utils.logger import get_logger
 from ..utils.locale import get_language_instruction, get_locale, set_locale, t
 from ..utils.openai_chat_compat import create_chat_completion, extract_chat_completion_text
@@ -263,13 +264,9 @@ class OasisProfileGenerator:
         # Zep客户端用于检索丰富上下文
         self.zep_api_key = zep_api_key or Config.ZEP_API_KEY
         self.zep_client = None
-        self.graph_id = graph_id
-        
-        if self.zep_api_key:
-            try:
-                self.zep_client = get_zep_client(self.zep_api_key)
-            except Exception as e:
-                logger.warning(f"Zep客户端初始化失败: {e}")
+        self.graph_id = None
+        if graph_id:
+            self.set_graph_id(graph_id)
     
     def generate_profile_from_entity(
         self, 
@@ -889,7 +886,18 @@ class OasisProfileGenerator:
             }
     
     def set_graph_id(self, graph_id: str):
-        """设置图谱ID用于Zep检索"""
+        """首次绑定时解析后端，避免并行检索期间更换图谱。"""
+        if not graph_id or (self.graph_id and self.graph_id != graph_id):
+            raise ValueError("画像生成器不能更换图谱")
+        if self.graph_id == graph_id:
+            return
+        client = local_for_graph(graph_id)
+        if client is None and self.zep_api_key:
+            try:
+                client = get_zep_client(self.zep_api_key)
+            except Exception as e:
+                logger.warning(f"Zep客户端初始化失败: {e}")
+        self.zep_client = client
         self.graph_id = graph_id
     
     def generate_profiles_from_entities(
@@ -922,7 +930,7 @@ class OasisProfileGenerator:
         
         # 设置graph_id用于Zep检索
         if graph_id:
-            self.graph_id = graph_id
+            self.set_graph_id(graph_id)
         
         total = len(entities)
         profiles = [None] * total  # 预分配列表保持顺序

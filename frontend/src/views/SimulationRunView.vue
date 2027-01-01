@@ -150,6 +150,15 @@ const toggleMaximize = (target) => {
 }
 
 const handleGoBack = async () => {
+  const stopBeforeLeaving = async () => {
+    const res = await stopSimulation({ simulation_id: currentSimulationId.value })
+    if (res.pending) {
+      addLog(res.error)
+      if (isSimulating.value) startGraphRefresh()
+      return false
+    }
+    return true
+  }
   // 在返回 Step 2 之前，先关闭正在运行的模拟
   addLog(t('log.preparingGoBack'))
   
@@ -171,7 +180,7 @@ const handleGoBack = async () => {
       } catch (closeErr) {
         addLog(t('log.closeSimEnvFailed'))
         try {
-          await stopSimulation({ simulation_id: currentSimulationId.value })
+          if (!await stopBeforeLeaving()) return
           addLog(t('log.simForceStopSuccess'))
         } catch (stopErr) {
           addLog(t('log.forceStopFailed', { error: stopErr.message }))
@@ -182,7 +191,7 @@ const handleGoBack = async () => {
       if (isSimulating.value) {
         addLog(t('log.stoppingSimProcess'))
         try {
-          await stopSimulation({ simulation_id: currentSimulationId.value })
+          if (!await stopBeforeLeaving()) return
           addLog(t('log.simStopped'))
         } catch (err) {
           addLog(t('log.stopSimFailed', { error: err.message }))

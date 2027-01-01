@@ -188,8 +188,8 @@ def test_pending_episode_wait_has_a_deadline(monkeypatch):
     )
     timestamps = iter([0.0, 2.0])
     monkeypatch.setattr(updater_module, "ZEP_INGESTION_WAIT_TIMEOUT_SECONDS", 1)
-    monkeypatch.setattr(updater_module.time, "time", lambda: next(timestamps))
-    monkeypatch.setattr(updater_module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(updater_module, "time", SimpleNamespace(
+        monotonic=lambda: next(timestamps), sleep=lambda _seconds: None))
 
     with pytest.raises(TimeoutError, match="pending"):
         updater._wait_for_pending_episodes()
@@ -223,7 +223,7 @@ def test_flush_deadline_keeps_unattempted_platform_for_a_safe_retry(monkeypatch)
     reddit_activity = _activity(2)
     reddit_activity.platform = "reddit"
     updater._platform_buffers["reddit"] = [reddit_activity]
-    monkeypatch.setattr(updater_module.time, "time", lambda: now[0])
+    monkeypatch.setattr(updater_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
 
     with pytest.raises(TimeoutError, match="deadline"):
         updater._flush_remaining(deadline=1.0)
@@ -235,3 +235,25 @@ def test_flush_deadline_keeps_unattempted_platform_for_a_safe_retry(monkeypatch)
     updater._flush_remaining(deadline=1.0)
     assert updater._platform_buffers["reddit"] == []
     assert len(writes) == 2
+
+
+def test_deadline_between_split_payloads_retains_only_unsent_tail(monkeypatch):
+    writes = []
+
+    def add(**kwargs):
+        writes.append(kwargs)
+        return SimpleNamespace(uuid_=f"episode-{len(writes)}")
+
+    updater = _updater(monkeypatch, add)
+    first = _activity(1, "a" * updater.MAX_EPISODE_CHARS)
+    tail = _activity(2, "tail")
+    updater._platform_buffers["twitter"] = [first, tail]
+    monkeypatch.setattr(updater_module, "time", SimpleNamespace(monotonic=lambda: len(writes)))
+    with pytest.raises(TimeoutError):
+        updater._flush_remaining(deadline=1)
+    assert updater._platform_buffers["twitter"] == [tail]
+    assert len(writes) == 1
+    updater._flush_remaining(deadline=3)
+    assert updater._platform_buffers["twitter"] == []
+    assert len(writes) == 2
+    assert updater.get_stats()["items_sent"] == 2

@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from zep_cloud import NotFoundError
 
 from ..config import Config
+from ..utils.memory_backend import local_for_graph
+from ..utils.local_memory import LocalMemoryClient
 from ..utils.logger import get_logger
 from ..utils.zep_paging import fetch_all_nodes, fetch_all_edges
 from ..utils.zep import call_zep_read_with_retry, get_zep_client
@@ -77,12 +79,14 @@ class ZepEntityReader:
     3. 获取每个实体的相关边和关联节点信息
     """
     
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, *, graph_id=None):
+        self.graph_id = graph_id
+        local = local_for_graph(graph_id)
         self.api_key = api_key or Config.ZEP_API_KEY
-        if not self.api_key:
+        if not self.api_key and local is None:
             raise ValueError("ZEP_API_KEY 未配置")
         
-        self.client = get_zep_client(self.api_key)
+        self.client = local or get_zep_client(self.api_key)
     
     def _call_with_retry(
         self, 
@@ -354,7 +358,9 @@ class ZepEntityReader:
         try:
             # 使用重试机制获取节点
             node = self._call_with_retry(
-                func=lambda: self.client.graph.node.get(uuid_=entity_uuid),
+                func=lambda: (self.client.graph.get_node(graph_id, entity_uuid)
+                              if isinstance(self.client, LocalMemoryClient)
+                              else self.client.graph.node.get(uuid_=entity_uuid)),
                 operation_name=f"获取节点详情(uuid={entity_uuid[:8]}...)"
             )
             
